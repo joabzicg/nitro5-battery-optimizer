@@ -144,11 +144,12 @@ dkms add -m linuwu-sense -v "$LS_VER"
 dkms build -m linuwu-sense -v "$LS_VER" -k "$KVER"
 dkms install -m linuwu-sense -v "$LS_VER" -k "$KVER" --force
 
-# Blacklist acer_wmi padrao e carrega ryzen_smu + linuwu_sense no boot
+# Blacklist acer_wmi padrao e carrega ryzen_smu + linuwu_sense + vkms no boot
 echo "blacklist acer_wmi" > /etc/modprobe.d/blacklist-acer_wmi.conf
 cat > /etc/modules-load.d/nitro5-modules.conf <<EOF
 ryzen_smu
 linuwu_sense
+vkms
 EOF
 
 # Garante assinatura explicita caso o DKMS nao tenha assinado (verifica com modinfo)
@@ -246,13 +247,22 @@ if [[ ! -f "$SUN_DEB" ]]; then
 fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y "$SUN_DEB"
 
-# Permissoes para Wayland KMS + uinput (zero popup portal, funciona ate travado!)
+# Permissoes para Wayland KMS + uinput + frame pacing (CAP_SYS_NICE)
 SUN_BIN="$(readlink -f "$(command -v sunshine)")"
-setcap cap_sys_admin+p "$SUN_BIN" || true
+setcap cap_sys_admin,cap_sys_nice+p "$SUN_BIN" || true
 usermod -aG input,video,render "$REAL_USER" || true
 udevadm control --reload-rules && udevadm trigger || true
 
-# Configura Sunshine para usar KMS + VAAPI na AMD Vega 6 (renderD128) — NAO acorda a GTX 1650!
+# Instala controlador RDP-like de monitor virtual (apaga eDP-1, troca resolucao p/ monitor cliente, trava tela ao sair)
+if [[ -f "$SCRIPT_DIR/sunshine-rdp-display.py" ]]; then
+    install -m 755 "$SCRIPT_DIR/sunshine-rdp-display.py" /usr/local/bin/sunshine-rdp-display
+    cat > /etc/sudoers.d/sunshine-rdp <<EOF
+$REAL_USER ALL=(root) NOPASSWD: /usr/sbin/modprobe vkms, /sbin/modprobe vkms, /usr/bin/tee /sys/class/drm/card*-Virtual-1/status, /usr/bin/tee /sys/class/backlight/*/brightness
+EOF
+    chmod 440 /etc/sudoers.d/sunshine-rdp
+fi
+
+# Configura Sunshine para usar KMS + VAAPI na AMD Vega 6 (renderD128) + prep-cmd RDP-like
 SUN_CFG_DIR="$REAL_HOME/.config/sunshine"
 sudo -u "$REAL_USER" mkdir -p "$SUN_CFG_DIR"
 if [[ ! -f "$SUN_CFG_DIR/sunshine.conf" ]]; then
@@ -263,6 +273,8 @@ encoder = vaapi
 adapter_name = /dev/dri/renderD128
 hevc_mode = 2
 upnp = off
+key_rightalt_to_key_win = disabled
+global_prep_cmd = [{"do":"/usr/local/bin/sunshine-rdp-display start","undo":"/usr/local/bin/sunshine-rdp-display stop"}]
 EOF
     chown "$REAL_USER:$REAL_USER" "$SUN_CFG_DIR/sunshine.conf"
 fi
