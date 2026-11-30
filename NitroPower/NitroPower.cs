@@ -1174,6 +1174,8 @@ namespace NitroPower
         private bool? _lastAcOnline = null;
         private string _preAcModeKey = "eco_agil";
         private bool _acAutoMonstroActive = false;
+        private DateTime _lastEcWatchdog = DateTime.MinValue;
+        private int _uiTickCount = 0;
 
         private static MediaBrush BrushHex(string hex)
         {
@@ -1269,13 +1271,36 @@ namespace NitroPower
             NativeHw.ReadSmuLocked();
 
             _fastTimer = new DispatcherTimer();
-            _fastTimer.Interval = TimeSpan.FromMilliseconds(450);
+            _fastTimer.Interval = TimeSpan.FromMilliseconds(750);
             _fastTimer.Tick += delegate { RefreshTick(); };
             _fastTimer.Start();
 
             if (startHidden) Hide();
             UpdateAdaptiveRate();
             RefreshTick();
+
+            // Garante que apos boot/reinicio o EC da Acer (22.5W padrao) seja imediatamente sobrescrito pelo modo salvo!
+            Task.Run(delegate
+            {
+                try
+                {
+                    BatteryInfo b = NativeHw.ReadBattery();
+                    string cur = NativeHw.GetManualMode();
+                    if (b.AcOnline)
+                    {
+                        PresetDef monstro = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == "monstro"; });
+                        if (monstro != null) NativeHw.ApplyPreset(monstro);
+                    }
+                    else if (!string.IsNullOrEmpty(cur) && cur != "auto")
+                    {
+                        if (cur == "monstro" || cur == "desempenho") cur = "eco_agil";
+                        PresetDef p = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == cur; });
+                        if (p != null) NativeHw.ApplyPreset(p);
+                    }
+                    _lastEcWatchdog = DateTime.UtcNow;
+                }
+                catch { }
+            });
         }
 
         private void UpdateAdaptiveRate()
@@ -1285,9 +1310,9 @@ namespace NitroPower
             _isHiddenMode = hidden;
             if (_fastTimer != null)
             {
-                // Janela aberta: 450ms ultra-fluido (<0.15% CPU via DLL in-process!)
+                // Janela aberta: 750ms suave e ultra-economico (<0.5% CPU!)
                 // Minimizado na bandeja: 3000ms (0.01% CPU, 0.00W na bateria!)
-                _fastTimer.Interval = TimeSpan.FromMilliseconds(hidden ? 3000 : 450);
+                _fastTimer.Interval = TimeSpan.FromMilliseconds(hidden ? 3000 : 750);
             }
         }
 
@@ -1957,18 +1982,47 @@ namespace NitroPower
             }
         }
 
+        private void RunEcWatchdogIfDue(bool acOnline)
+        {
+            if ((DateTime.UtcNow - _lastEcWatchdog).TotalSeconds < 15.0) return;
+            _lastEcWatchdog = DateTime.UtcNow;
+            string cur = NativeHw.GetManualMode();
+            if (string.IsNullOrEmpty(cur) || cur == "auto" || cur == "custom") return;
+            PresetDef p = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == cur; });
+            if (p == null) return;
+            // Le o STAPM real in-process (~0.3ms) e corrige instantaneamente se o EC da Acer resetou pra 22.5W/45W!
+            NativeHw.ReadSmuLocked();
+            SmuInfo smu = NativeHw.GetCachedSmu();
+            if (smu.Available && smu.StapmLimit > 0 && Math.Abs(smu.StapmLimit - p.StapmW) > 1.5)
+            {
+                Task.Run(delegate
+                {
+                    NativeHw.ApplySmuLocked(p.StapmW, p.FastW, p.TctlC, p.TdcA, p.EdcA, p.PowerSaving);
+                    if (p.Key == "eco_ultra" || p.Key == "eco_agil")
+                    {
+                        Guid sc = NativeHw.GetActiveScheme();
+                        NativeHw.WritePowerBoth(sc, NativeHw.SubProcessor, NativeHw.SetBoostMode, (uint)p.Boost);
+                        NativeHw.WritePowerBoth(sc, NativeHw.SubProcessor, NativeHw.SetCpMax, 67u);
+                        NativeHw.SetActiveScheme(sc);
+                    }
+                    NativeHw.ReadSmuLocked();
+                });
+            }
+        }
+
         private void RefreshTick()
         {
             try
             {
                 bool activeUi = (IsVisible && WindowState != WindowState.Minimized);
-                // Quando na bandeja: le APENAS bateria + GTX (~0.1ms) sem acordar SMU/UI!
+                // Quando na bandeja: le APENAS bateria + GTX (~0.1ms) + EC Watchdog a cada 15s!
                 if (!activeUi)
                 {
                     TelemetrySnapshot slim = new TelemetrySnapshot();
                     slim.Time = DateTime.Now;
                     slim.Battery = NativeHw.ReadBattery();
                     CheckAcAutoMonstro(slim.Battery.AcOnline);
+                    RunEcWatchdogIfDue(slim.Battery.AcOnline);
                     NativeHw.ReadGtxState(out slim.GtxState, out slim.GtxAwake);
                     slim.DisplayHz = NativeHw.GetDisplayHz();
                     slim.DetectedModeLabel = _lastSnap != null ? _lastSnap.DetectedModeLabel : "NITRO POWER";
@@ -1980,7 +2034,9 @@ namespace NitroPower
                 NativeHw.ReadSmuLocked();
                 TelemetrySnapshot s = NativeHw.CollectSnapshot();
                 CheckAcAutoMonstro(s.Battery.AcOnline);
+                RunEcWatchdogIfDue(s.Battery.AcOnline);
                 _lastSnap = s;
+                _uiTickCount++;
 
                 // Historico pro osciloscopio (Bateria W, APU W, CPU %, Hora)
                 double apuCur = (s.Smu.Available && s.Smu.FastValue >= 0) ? s.Smu.FastValue : ((s.Smu.Available && s.Smu.StapmValue >= 0) ? s.Smu.StapmValue : 0.0);
@@ -2071,7 +2127,7 @@ namespace NitroPower
                 StyleSeg(_btnFanCustom, s.FanMode.StartsWith("CUSTOM"));
 
                 DrawWaveform();
-                DrawBreakdown(s);
+                if (_uiTickCount % 2 == 1) DrawBreakdown(s);
             }
             catch { }
         }
