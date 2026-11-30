@@ -144,12 +144,11 @@ dkms add -m linuwu-sense -v "$LS_VER"
 dkms build -m linuwu-sense -v "$LS_VER" -k "$KVER"
 dkms install -m linuwu-sense -v "$LS_VER" -k "$KVER" --force
 
-# Blacklist acer_wmi padrao e carrega ryzen_smu + linuwu_sense + vkms no boot
+# Blacklist acer_wmi padrao e carrega ryzen_smu + linuwu_sense no boot
 echo "blacklist acer_wmi" > /etc/modprobe.d/blacklist-acer_wmi.conf
 cat > /etc/modules-load.d/nitro5-modules.conf <<EOF
 ryzen_smu
 linuwu_sense
-vkms
 EOF
 
 # Garante assinatura explicita caso o DKMS nao tenha assinado (verifica com modinfo)
@@ -247,17 +246,17 @@ if [[ ! -f "$SUN_DEB" ]]; then
 fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y "$SUN_DEB"
 
-# Permissoes para Wayland KMS + uinput + frame pacing (CAP_SYS_NICE)
+# Permissoes para Wayland KMS + uinput (SOMENTE cap_sys_admin+p, senao drop_elevated_privileges falha!)
 SUN_BIN="$(readlink -f "$(command -v sunshine)")"
-setcap cap_sys_admin,cap_sys_nice+p "$SUN_BIN" || true
+setcap cap_sys_admin+p "$SUN_BIN" || true
 usermod -aG input,video,render "$REAL_USER" || true
 udevadm control --reload-rules && udevadm trigger || true
 
-# Instala controlador RDP-like de monitor virtual (apaga eDP-1, troca resolucao p/ monitor cliente, trava tela ao sair)
+# Instala controlador RDP-like de privacidade (apaga backlight da eDP-1, casa Hz, trava tela ao sair)
 if [[ -f "$SCRIPT_DIR/sunshine-rdp-display.py" ]]; then
     install -m 755 "$SCRIPT_DIR/sunshine-rdp-display.py" /usr/local/bin/sunshine-rdp-display
     cat > /etc/sudoers.d/sunshine-rdp <<EOF
-$REAL_USER ALL=(root) NOPASSWD: /usr/sbin/modprobe vkms, /sbin/modprobe vkms, /usr/bin/tee /sys/class/drm/card*-Virtual-1/status, /usr/bin/tee /sys/class/backlight/*/brightness
+$REAL_USER ALL=(root) NOPASSWD: /usr/bin/tee /sys/class/backlight/*/brightness, /usr/bin/tee /sys/class/backlight/*/bl_power
 EOF
     chmod 440 /etc/sudoers.d/sunshine-rdp
 fi
