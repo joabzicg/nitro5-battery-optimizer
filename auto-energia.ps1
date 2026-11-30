@@ -14,6 +14,14 @@ $AppsSilenciososGpu = 'AMDRSServ', 'AMDRSSrcExt', 'NVIDIA Overlay', 'nvsphelper6
 $logDir = Join-Path $env:LOCALAPPDATA 'Energia'
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir 'auto-energia.log'
+$manualModeFile = Join-Path $logDir 'manual-mode.txt'
+function Test-ManualOverride {
+    if (-not (Test-Path $manualModeFile)) { return $false }
+    try {
+        $v = (Get-Content $manualModeFile -Raw -ErrorAction SilentlyContinue).Trim()
+        return ($v -and $v -ne 'auto')
+    } catch { return $false }
+}
 function Log($m) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $m" | Out-File -Append -Encoding utf8 $log }
 
 Add-Type @"
@@ -116,13 +124,32 @@ public class Energia {
     return PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, out v) == 0 ? (int)v : -1;
   }
   public static int SetHz(int hz) {
-    DEVMODE dm = new DEVMODE();
-    dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
-    if (!EnumDisplaySettings(null, -1, ref dm)) return -99;
-    if (dm.dmDisplayFrequency == hz) return 0;
-    dm.dmDisplayFrequency = hz;
-    dm.dmFields = 0x400000;
-    return ChangeDisplaySettings(ref dm, 1);
+    DEVMODE cur = new DEVMODE();
+    cur.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+    if (!EnumDisplaySettings(null, -1, ref cur)) return -99;
+    if (cur.dmDisplayFrequency <= 1 || cur.dmDisplayFrequency == hz) return 0;
+    DEVMODE chosen = cur;
+    bool found = false;
+    for (int i = 0; ; i++) {
+      DEVMODE cand = new DEVMODE();
+      cand.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+      if (!EnumDisplaySettings(null, i, ref cand)) break;
+      if (cand.dmPelsWidth == cur.dmPelsWidth && cand.dmPelsHeight == cur.dmPelsHeight &&
+          cand.dmBitsPerPel == cur.dmBitsPerPel && cand.dmDisplayFrequency == hz) {
+        chosen = cand;
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      chosen.dmFields = 0x40000 | 0x80000 | 0x100000 | 0x400000;
+    } else {
+      chosen.dmDisplayFrequency = hz;
+      chosen.dmFields = 0x400000;
+    }
+    int r = ChangeDisplaySettings(ref chosen, 1);
+    if (r != 0) r = ChangeDisplaySettings(ref chosen, 0);
+    return r;
   }
 }
 "@
@@ -194,8 +221,8 @@ function Set-RyzenSMU([ValidateSet('economia', 'desempenho')][string]$perfil) {
             # enquanto o teto 9000/10000 (~8.1W STAPM / ~9.0W Fast reais) + 4 nucleos ativos (67%) segura <= 17W!
             & $RyzenAdj --stapm-limit=9000 --fast-limit=10000 --slow-limit=9000 --apu-slow-limit=9000 --vrm-current=24000 --vrmmax-current=32000 --vrmsoc-current=15000 --vrmsocmax-current=22000 --tctl-temp=72 --max-performance 2>$null | Out-Null
         } else {
-            # Tomada "Forte & Controlado": segura 3.90-3.95 GHz cheios (48W STAPM / 56W Fast + teto seguro 90C)
-            & $RyzenAdj --stapm-limit=48000 --fast-limit=56000 --slow-limit=48000 --apu-slow-limit=48000 --vrm-current=68000 --vrmmax-current=98000 --vrmsoc-current=25000 --vrmsocmax-current=35000 --tctl-temp=90 --max-performance 2>$null | Out-Null
+            # Tomada "Forte & Controlado": segura 4.0 GHz cheios (55W STAPM / 62W Fast / 75A TDC / 110A EDC + teto seguro 92C)
+            & $RyzenAdj --stapm-limit=55000 --fast-limit=62000 --slow-limit=55000 --apu-slow-limit=55000 --vrm-current=75000 --vrmmax-current=110000 --vrmsoc-current=26000 --vrmsocmax-current=38000 --tctl-temp=92 --max-performance 2>$null | Out-Null
         }
     } catch {}
     # Teste isolado (logman, provedores de audio) mostrou 0 glitches por escrita do ryzenadj, entao
@@ -211,11 +238,11 @@ function Test-SmuEconomia {
     return $true   # sem leitura: nao mexe (evita escrever no SMU a toa)
 }
 
-# Le o STAPM atual do SMU na tomada; $true se ainda esta >= 42W (EC do NitroSense nao derrubou pra economia/35W).
+# Le o STAPM atual do SMU na tomada; $true se ainda esta >= 46W (EC do NitroSense nao derrubou pra economia/35W).
 function Test-SmuDesempenho {
     try {
         $info = & $RyzenAdj -i 2>$null | Out-String
-        if ($info -match 'STAPM LIMIT\s*\|\s*([\d.]+)') { return ([double]$Matches[1] -ge 42.0) }
+        if ($info -match 'STAPM LIMIT\s*\|\s*([\d.]+)') { return ([double]$Matches[1] -ge 46.0) }
     } catch {}
     return $true
 }
@@ -379,7 +406,7 @@ function Modo-Desempenho($motivo) {
 
     $sw.Stop()
     $tag = if ($naBat) { 'BATERIA TURBO' } else { 'TOMADA' }
-    Log "DESEMPENHO ($motivo [$tag]; plano: Desempenho Maximo, SMU: 48W/56W 90C, NV_DRS: $nvDrs, 144 Hz: $hz, modo: $o, $($sw.ElapsedMilliseconds)ms)"
+    Log "DESEMPENHO ($motivo [$tag]; plano: Desempenho Maximo, SMU: 55W/62W 92C, NV_DRS: $nvDrs, 144 Hz: $hz, modo: $o, $($sw.ElapsedMilliseconds)ms)"
 }
 
 # Regras (vale o ultimo evento):
@@ -411,6 +438,15 @@ while ($true) {
         $fonte = $PM::PowerSupplyStatus
         $es = $PM::EnergySaverStatus -eq 'On'
         $novo = $null; $motivo = $null
+
+        # Se o usuario escolheu um modo manual no Nitro Power, respeita e nao sobrescreve
+        if (Test-ManualOverride) {
+            $fonteAnt = $fonte
+            $esAnt = $es
+            $ultimoSmu = $agora
+            Start-Sleep -Milliseconds 1000
+            continue
+        }
 
         # Detectou retorno de suspensao/hibernacao (salto de relogio > 8s num loop de 500ms)!
         if ($gapSec -gt 8) {
@@ -488,7 +524,7 @@ while ($true) {
                     Aplicar-PlanoDesempenho -NaBateria:$naBat
                 }
                 if (-not (Test-SmuDesempenho)) {
-                    Log 'EC do NitroSense derrubou STAPM na tomada (<42W): reaplicando 48W/56W 90C'
+                    Log 'EC do NitroSense derrubou STAPM na tomada (<46W): reaplicando 55W/62W 92C'
                     Set-RyzenSMU 'desempenho'
                 }
             }

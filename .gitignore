@@ -1,4 +1,4 @@
-# Logs, backups e scripts temporarios de diagnostico
+# Logs, backups e scripts locais/temporarios de pos-formatacao
 *.log
 *.log.old
 *.backup*.ps1
@@ -6,6 +6,18 @@ vigia/*.log
 vigia/probe.ps1
 vigia/stress.ps1
 vigia/test-reset.ps1
+diag-cpu-ac.*
+restaurar-pos-formatacao.*
+instalar-equalizador.*
+resgatar-eq-ui.*
+limpar-boot-pendrive.*
+aplicar-boot-bonito.*
+finalizar-tudo-admin.ps1
+criar-pendrive-ssd.*
+remover-pendrive-ssd.bat
 
-# Binarios de terceiros (baixados automaticamente pelo instalar.ps1 direto do GitHub oficial FlyGoat/RyzenAdj)
+# Binarios de terceiros e artefatos compilados (gerados pelo instalar.ps1 / compilar-nitropower.ps1)
 ryzenadj/
+NitroPower/*.exe
+NitroPower/*.dll
+NitroPower/*.sys
