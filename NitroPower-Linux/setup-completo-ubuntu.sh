@@ -189,10 +189,15 @@ fi
 # ------------------------------------------------------------------------------
 echo ""
 echo "[4/8] Instalando Nitro Power Linux + fix de audio anti-estalo..."
-mkdir -p "$APP_DIR"
+mkdir -p "$APP_DIR" /usr/share/icons/hicolor/scalable/apps
 install -m 755 "$SCRIPT_DIR/nitro_power_linux.py" "$APP_DIR/nitro_power_linux.py"
 install -m 755 "$SCRIPT_DIR/nitro-power-helper.py" "$HELPER_DST"
 install -m 755 "$SCRIPT_DIR/gdrive-sync-ubuntu.sh" "$APP_DIR/gdrive-sync-ubuntu.sh"
+if [[ -f "$SCRIPT_DIR/nitro-power.svg" ]]; then
+    install -m 644 "$SCRIPT_DIR/nitro-power.svg" "$APP_DIR/nitro-power.svg"
+    install -m 644 "$SCRIPT_DIR/nitro-power.svg" /usr/share/icons/hicolor/scalable/apps/nitro-power.svg
+    gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
+fi
 
 echo "$REAL_USER ALL=(root) NOPASSWD: $HELPER_DST" > /etc/sudoers.d/nitro-power
 chmod 440 /etc/sudoers.d/nitro-power
@@ -209,7 +214,8 @@ cat > "$REAL_HOME/.local/share/applications/nitro-power.desktop" <<EOF
 Name=Nitro Power
 Comment=Gerenciador de Energia, SMU Ryzen e Ventoinhas — Acer Nitro 5 AN515-44
 Exec=python3 $APP_DIR/nitro_power_linux.py
-Icon=utilities-system-monitor
+Icon=nitro-power
+StartupWMClass=nitro-power
 Terminal=false
 Type=Application
 Categories=System;Utility;
@@ -218,7 +224,8 @@ cat > "$REAL_HOME/.config/autostart/nitro-power.desktop" <<EOF
 [Desktop Entry]
 Name=Nitro Power (Tray)
 Exec=python3 $APP_DIR/nitro_power_linux.py --tray
-Icon=utilities-system-monitor
+Icon=nitro-power
+StartupWMClass=nitro-power
 Terminal=false
 Type=Application
 X-GNOME-Autostart-enabled=true

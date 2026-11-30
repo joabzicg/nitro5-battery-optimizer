@@ -23,14 +23,15 @@ from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, pyqtSignal, QObject
 from PyQt6.QtGui import (
-    QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QAction
+    QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QAction
 )
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu,
-    QPushButton, QScrollArea, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget
+    QPushButton, QScrollArea, QSizePolicy, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget
 )
 
 HELPER = "/usr/local/sbin/nitro-power-helper"
+ICON_PATH = "/opt/nitro-power/nitro-power.svg"
 STATE_DIR = os.path.expanduser("~/.local/share/nitro-power")
 MODE_FILE = os.path.join(STATE_DIR, "manual-mode.txt")
 PAUSED_FILE = os.path.join(STATE_DIR, "detect-paused.txt")
@@ -187,8 +188,10 @@ class LinuxHw:
         if e_now == 0:
             q_now = int(read_file(os.path.join(self._bat_dir, "charge_now"), "0") or 0)
             q_full = int(read_file(os.path.join(self._bat_dir, "charge_full"), "0") or 0)
-            rem_wh = (q_now * volt) / 1e6
-            full_wh = (q_full * volt) / 1e6
+            v_nom_uv = int(read_file(os.path.join(self._bat_dir, "voltage_min_design"), "0") or 0)
+            v_nom = (v_nom_uv / 1e6) if v_nom_uv > 0 else (volt if volt > 0 else 15.4)
+            rem_wh = (q_now * v_nom) / 1e6
+            full_wh = (q_full * v_nom) / 1e6
         else:
             rem_wh = e_now / 1e6
             full_wh = e_full / 1e6
@@ -412,7 +415,8 @@ class LinuxHw:
 class OscilloscopeWidget(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(175)
+        self.setMinimumHeight(210)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.hist_w: List[float] = []
         self.hist_apu: List[float] = []
         self.hist_cpu: List[float] = []
@@ -433,7 +437,7 @@ class OscilloscopeWidget(QWidget):
         W, H = self.width(), self.height()
         p.fillRect(0, 0, W, H, QColor(BG_RECESS))
 
-        pad_l, pad_r, pad_t, pad_b = 42, 40, 12, 22
+        pad_l, pad_r, pad_t, pad_b = 46, 46, 12, 24
         pw, ph = W - pad_l - pad_r, H - pad_t - pad_b
         if pw < 40 or ph < 30:
             return
@@ -447,7 +451,8 @@ class OscilloscopeWidget(QWidget):
         max_w = 25.0 if peak <= 22 else 30.0 if peak <= 27 else 40.0 if peak <= 36 else 50.0 if peak <= 46 else 70.0
 
         # Grid + labels
-        p.setFont(QFont("Monospace", 8))
+        font_axis = QFont("Monospace", 8)
+        p.setFont(font_axis)
         for i in range(5):
             frac = i / 4.0
             y = pad_t + (1.0 - frac) * ph
@@ -456,7 +461,7 @@ class OscilloscopeWidget(QWidget):
             p.setPen(QColor(TXT_MUTED))
             p.drawText(4, int(y + 4), f"{int(round(max_w * frac))}W")
             p.setPen(QColor(SIG_BLUE))
-            p.drawText(int(pad_l + pw + 5), int(y + 4), f"{int(frac * 100)}%")
+            p.drawText(int(pad_l + pw + 6), int(y + 4), f"{int(frac * 100)}%")
 
         # Meta 15W
         if max_w >= 16:
@@ -490,19 +495,24 @@ class OscilloscopeWidget(QWidget):
             p.setPen(QPen(QColor(color), width))
             p.drawPath(path)
 
-        draw_series(self.hist_cpu, 100.0, SIG_BLUE, 1.3)
-        draw_series(self.hist_apu, max_w, SIG_GOLD, 1.6)
+        draw_series(self.hist_cpu, 100.0, SIG_BLUE, 1.4)
+        draw_series(self.hist_apu, max_w, SIG_GOLD, 1.7)
         draw_series(self.hist_w, max_w, ACCENT_ORANGE, 2.2, fill=True)
 
         p.setPen(QColor(TXT_MUTED))
-        p.drawText(pad_l, H - 5, self.hist_t[0])
-        p.drawText(W - 95, H - 5, f"{self.hist_t[-1]} (agora)")
+        p.setFont(font_axis)
+        fm = QFontMetrics(font_axis)
+        p.drawText(pad_l, H - 6, self.hist_t[0])
+        right_lbl = f"{self.hist_t[-1]} (agora)"
+        rw = fm.horizontalAdvance(right_lbl)
+        p.drawText(max(pad_l + 60, pad_l + pw - rw), H - 6, right_lbl)
 
 
 class BreakdownWidget(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(175)
+        self.setMinimumHeight(210)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.items: List[Tuple[str, float, str]] = []
         self.total = 0.0
         self.tip = "Coletando telemetria..."
@@ -534,24 +544,34 @@ class BreakdownWidget(QWidget):
                 p.fillRect(QRectF(cx, by, sw, bh), QColor(col))
                 cx += sw
 
-        y = 30
-        p.setFont(QFont("Monospace", 9))
+        top_y = 28
+        bot_reserve = 26
+        avail_h = max(120, H - top_y - bot_reserve)
+        row_h = min(44, max(24, avail_h // max(1, len(self.items))))
+        y = top_y
+
+        row_font = QFont("Monospace", 9)
+        p.setFont(row_font)
+        fm = QFontMetrics(row_font)
         for label, val, col in self.items:
             pct = int(round(100.0 * val / tot))
+            val_txt = f"{val:.1f}W ({pct}%)"
+            vw = fm.horizontalAdvance(val_txt)
             p.setPen(QColor(col))
-            p.drawText(10, y + 10, f"● {label}")
+            p.drawText(10, y + 12, f"● {label}")
             p.setPen(QColor(TXT_PRIMARY))
-            p.drawText(W - 95, y + 10, f"{val:.1f}W ({pct}%)")
-            # mini bar
-            p.fillRect(10, y + 15, W - 20, 4, QColor("#23232C"))
+            p.drawText(max(120, W - 10 - vw), y + 12, val_txt)
+            # mini bar com espaco limpo abaixo do texto
+            bar_y = y + 18
+            p.fillRect(10, bar_y, W - 20, 5, QColor("#23232C"))
             fw = max(2, int((val / tot) * (W - 20))) if val > 0.05 else 0
             if fw:
-                p.fillRect(10, y + 15, fw, 4, QColor(col))
-            y += 24
+                p.fillRect(10, bar_y, fw, 5, QColor(col))
+            y += row_h
 
         p.setPen(QColor(self.tip_color))
         p.setFont(QFont("Monospace", 8))
-        p.drawText(10, H - 6, self.tip)
+        p.drawText(10, H - 8, self.tip)
 
 
 class Signals(QObject):
@@ -573,18 +593,34 @@ class NitroPowerWindow(QMainWindow):
         self.ac_auto_monstro = False
         self.real_exit = False
         self.mode_btns = {}
+        self.hz_btns = {}
+        self.core_btns = {}
+        self.boost_btns = {}
+        self.epp_btns = {}
+        self.aspm_btns = {}
+        self.fan_btns = {}
 
         self.setWindowTitle("Nitro Power Linux  —  Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)")
-        self.resize(1120, 760)
+        if os.path.exists(ICON_PATH):
+            self.setWindowIcon(QIcon(ICON_PATH))
+        self.resize(1180, 780)
+        self.setMinimumSize(960, 680)
         self.setStyleSheet(f"""
-            QMainWindow, QWidget {{ background: {BG_CHASSIS}; color: {TXT_PRIMARY}; font-family: 'Ubuntu', 'Segoe UI', sans-serif; }}
+            QMainWindow {{ background: {BG_CHASSIS}; color: {TXT_PRIMARY}; font-family: 'Ubuntu', 'Segoe UI', sans-serif; }}
+            QWidget#centralRoot, QWidget#scrollBody, QScrollArea {{ background: {BG_CHASSIS}; color: {TXT_PRIMARY}; font-family: 'Ubuntu', 'Segoe UI', sans-serif; }}
+            QLabel {{ background: transparent; color: {TXT_PRIMARY}; }}
+            QSlider {{ background: transparent; }}
             QFrame#card {{ background: {BG_PLATE}; border: 1px solid {BORDER_LINE}; border-radius: 6px; }}
             QFrame#recess {{ background: {BG_RECESS}; border: 1px solid {BORDER_LINE}; border-radius: 6px; }}
             QPushButton {{ background: {BG_PLATE}; color: {TXT_PRIMARY}; border: 1px solid {BORDER_LINE}; border-radius: 5px; padding: 6px 10px; font-weight: 600; }}
-            QPushButton:hover {{ border-color: {ACCENT_ORANGE}; }}
+            QPushButton:hover {{ border-color: {ACCENT_ORANGE}; background: #222229; }}
             QPushButton[active="true"] {{ background: {ACCENT_ORANGE_DIM}; border: 1px solid {ACCENT_ORANGE}; border-top: 3px solid {ACCENT_ORANGE}; color: {TXT_PRIMARY}; }}
+            QPushButton[subactive="true"] {{ background: {ACCENT_ORANGE_DIM}; border: 1px solid {ACCENT_ORANGE}; color: {ACCENT_ORANGE}; }}
             QSlider::groove:horizontal {{ height: 4px; background: #2A2A32; border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ height: 4px; background: {ACCENT_ORANGE}; border-radius: 2px; }}
             QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: {ACCENT_ORANGE}; }}
+            QMenu {{ background: {BG_PLATE}; color: {TXT_PRIMARY}; border: 1px solid {BORDER_LINE}; }}
+            QMenu::item:selected {{ background: {ACCENT_ORANGE_DIM}; color: {ACCENT_ORANGE}; }}
         """)
 
         self._build_ui()
@@ -606,6 +642,7 @@ class NitroPowerWindow(QMainWindow):
 
     def _build_ui(self):
         central = QWidget()
+        central.setObjectName("centralRoot")
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -615,87 +652,97 @@ class NitroPowerWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body_w = QWidget()
+        body_w.setObjectName("scrollBody")
         body = QVBoxLayout(body_w)
-        body.setContentsMargins(16, 14, 16, 14)
-        body.setSpacing(12)
+        body.setContentsMargins(16, 12, 16, 12)
+        body.setSpacing(10)
         scroll.setWidget(body_w)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
 
-        # 1. Banner de modo + botao DETECCAO
+        # 1. Banner de modo + botao DETECCAO (altura fixa, nunca estica em tela cheia!)
         banner = self._card()
+        banner.setFixedHeight(52)
+        banner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         bh = QHBoxLayout(banner)
-        bh.setContentsMargins(14, 10, 14, 10)
+        bh.setContentsMargins(14, 6, 14, 6)
         lbl_t = QLabel("MODO ATUAL:")
         lbl_t.setStyleSheet(f"color: {TXT_MUTED}; font-family: Monospace; font-size: 13px;")
         self.lbl_mode = QLabel("DETECTANDO...")
         self.lbl_mode.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-size: 16px; font-weight: bold;")
-        bh.addWidget(lbl_t); bh.addWidget(self.lbl_mode); bh.addStretch()
+        bh.addWidget(lbl_t); bh.addSpacing(6); bh.addWidget(self.lbl_mode); bh.addStretch()
 
         self.btn_detect = QPushButton()
+        self.btn_detect.setFixedHeight(32)
         self.btn_detect.clicked.connect(self.toggle_detect)
         self._update_detect_visual()
         self.lbl_ctrl = QLabel("[ AUTO ]")
         self.lbl_ctrl.setStyleSheet(f"color: {SIG_GREEN}; font-family: Monospace; font-weight: bold;")
-        bh.addWidget(self.btn_detect); bh.addSpacing(10); bh.addWidget(self.lbl_ctrl)
-        body.addWidget(banner)
+        bh.addWidget(self.btn_detect); bh.addSpacing(12); bh.addWidget(self.lbl_ctrl)
+        body.addWidget(banner, 0)
 
-        # 2. 5 Medidores Hardware
+        # 2. 5 Medidores Hardware (altura fixa compacta!)
         meters_row = QHBoxLayout()
-        meters_row.setSpacing(8)
+        meters_row.setSpacing(10)
         self.m_watts, self.m_watts_sub = self._add_meter(meters_row, "CONSUMO BATERIA")
         self.m_apu, self.m_apu_sub = self._add_meter(meters_row, "APU RYZEN (SMU)")
         self.m_bat, self.m_bat_sub = self._add_meter(meters_row, "AUTONOMIA")
         self.m_gtx, self.m_gtx_sub = self._add_meter(meters_row, "NVIDIA GTX 1650")
         self.m_cpu, self.m_cpu_sub = self._add_meter(meters_row, "CPU / DISPLAY")
-        body.addLayout(meters_row)
+        body.addLayout(meters_row, 0)
 
-        # 3. Graficos (60% Osciloscopio | 40% Composicao)
+        # 3. Graficos (60% Osciloscopio | 40% Composicao) — UNICA secao que expande em tela cheia!
         charts = QHBoxLayout()
         charts.setSpacing(10)
 
         g_card = QFrame(); g_card.setObjectName("recess")
-        gv = QVBoxLayout(g_card); gv.setContentsMargins(12, 10, 12, 10)
+        g_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        gv = QVBoxLayout(g_card); gv.setContentsMargins(12, 10, 12, 10); gv.setSpacing(6)
         self.lbl_gstats = QLabel("● Bat (W)   ● APU (W)   ● CPU (%)   -- 15W")
         self.lbl_gstats.setStyleSheet(f"font-family: Monospace; font-size: 11px; color: {TXT_MUTED};")
         self.scope = OscilloscopeWidget()
-        gv.addWidget(self.lbl_gstats); gv.addWidget(self.scope)
+        gv.addWidget(self.lbl_gstats, 0); gv.addWidget(self.scope, 1)
         charts.addWidget(g_card, 60)
 
         b_card = QFrame(); b_card.setObjectName("recess")
-        bv = QVBoxLayout(b_card); bv.setContentsMargins(12, 10, 12, 10)
+        b_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        bv = QVBoxLayout(b_card); bv.setContentsMargins(12, 10, 12, 10); bv.setSpacing(6)
         self.lbl_btotal = QLabel("COMPOSICAO DO CONSUMO")
         self.lbl_btotal.setStyleSheet(f"font-family: Monospace; font-size: 11px; font-weight: bold; color: {ACCENT_ORANGE};")
         self.breakdown = BreakdownWidget()
-        bv.addWidget(self.lbl_btotal); bv.addWidget(self.breakdown)
+        bv.addWidget(self.lbl_btotal, 0); bv.addWidget(self.breakdown, 1)
         charts.addWidget(b_card, 40)
-        body.addLayout(charts)
+        body.addLayout(charts, 1)
 
-        # 4. 6 Modos Instantaneos
+        # 4. 6 Modos Instantaneos (altura fixa!)
         modes_row = QHBoxLayout(); modes_row.setSpacing(8)
         b_auto = QPushButton("AUTO\nTomada / Bat")
+        b_auto.setFixedHeight(54)
         b_auto.clicked.connect(lambda: self.trigger_mode("auto", "AUTO"))
         self.mode_btns["auto"] = b_auto
         modes_row.addWidget(b_auto)
         for p in PRESETS:
             btn = QPushButton(f"{p.title}\n{p.sub}")
+            btn.setFixedHeight(54)
             btn.clicked.connect(lambda _, pr=p: self.trigger_mode(pr.key, pr.title))
             self.mode_btns[p.key] = btn
             modes_row.addWidget(btn)
-        body.addLayout(modes_row)
+        body.addLayout(modes_row, 0)
 
-        # 5. Controles Finos (Tela/CPU + SMU/Plataforma/Fans)
+        # 5. Controles Finos (Tela/CPU + SMU/Plataforma/Fans — altura fixa limpa!)
         ctrl_grid = QHBoxLayout(); ctrl_grid.setSpacing(10)
 
         left = self._card()
-        lv = QVBoxLayout(left); lv.setContentsMargins(14, 12, 14, 12); lv.setSpacing(8)
+        left.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lv = QVBoxLayout(left); lv.setContentsMargins(14, 10, 14, 10); lv.setSpacing(7)
         l_hdr = QLabel("TELA · NUCLEOS · BOOST · EPP · ASPM")
-        l_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
+        l_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold; font-size: 12px;")
         lv.addWidget(l_hdr)
 
-        hz_row = QHBoxLayout()
+        hz_row = QHBoxLayout(); hz_row.setSpacing(6)
         for hz in (60, 144):
             b = QPushButton(f"{hz} Hz")
             b.clicked.connect(lambda _, h=hz: self.run_bg(f"Tela -> {h} Hz", lambda: self.hw.set_hz(h)))
+            self.hz_btns[hz] = b
             hz_row.addWidget(b)
         lv.addLayout(hz_row)
 
@@ -705,39 +752,44 @@ class NitroPowerWindow(QMainWindow):
         self.sl_br.sliderReleased.connect(lambda: self.run_bg(f"Brilho -> {self.sl_br.value()}%", lambda: run_helper("set-brightness", self.sl_br.value())))
         lv.addWidget(self.lbl_br); lv.addWidget(self.sl_br)
 
-        c_row = QHBoxLayout()
+        c_row = QHBoxLayout(); c_row.setSpacing(6)
         for c in (2, 3, 4, 5, 6):
             b = QPushButton(f"{c}c")
             b.clicked.connect(lambda _, nc=c: self.run_bg(f"{nc} nucleos", lambda: (save_mode("custom"), run_helper("set-cores", nc))))
+            self.core_btns[c] = b
             c_row.addWidget(b)
         lv.addLayout(c_row)
 
-        b_row = QHBoxLayout()
+        b_row = QHBoxLayout(); b_row.setSpacing(6)
         for lbl, val in (("BOOST OFF", 0), ("BOOST ON", 1)):
             b = QPushButton(lbl)
             b.clicked.connect(lambda _, bv=val, bl=lbl: self.run_bg(bl, lambda: (save_mode("custom"), run_helper("set-boost", bv))))
+            self.boost_btns[val] = b
             b_row.addWidget(b)
         lv.addLayout(b_row)
 
-        epp_row = QHBoxLayout()
+        epp_row = QHBoxLayout(); epp_row.setSpacing(6)
         for lbl, ev in (("EPP ECO", "power"), ("BAL", "balance_power"), ("PERF", "performance")):
             b = QPushButton(lbl)
             b.clicked.connect(lambda _, e=ev, l=lbl: self.run_bg(l, lambda: (save_mode("custom"), run_helper("set-epp", e))))
+            self.epp_btns[ev] = b
             epp_row.addWidget(b)
         lv.addLayout(epp_row)
 
-        aspm_row = QHBoxLayout()
+        aspm_row = QHBoxLayout(); aspm_row.setSpacing(6)
         for lbl, av in (("ASPM OFF", "performance"), ("MED", "powersave"), ("MAX ECO", "powersupersave")):
             b = QPushButton(lbl)
             b.clicked.connect(lambda _, a=av, l=lbl: self.run_bg(l, lambda: run_helper("set-aspm", a)))
+            self.aspm_btns[av] = b
             aspm_row.addWidget(b)
         lv.addLayout(aspm_row)
         ctrl_grid.addWidget(left, 50)
 
         right = self._card()
-        rv = QVBoxLayout(right); rv.setContentsMargins(14, 12, 14, 12); rv.setSpacing(8)
+        right.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        rv = QVBoxLayout(right); rv.setContentsMargins(14, 10, 14, 10); rv.setSpacing(7)
         r_hdr = QLabel("SMU RYZENADJ · PLATAFORMA · VENTOINHAS ACER")
-        r_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
+        r_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold; font-size: 12px;")
         rv.addWidget(r_hdr)
 
         self.lbl_stapm = QLabel("STAPM Limit: 9 W")
@@ -747,7 +799,7 @@ class NitroPowerWindow(QMainWindow):
         self.sl_tctl = QSlider(Qt.Orientation.Horizontal); self.sl_tctl.setRange(60, 95); self.sl_tctl.setValue(72)
         self.sl_tctl.valueChanged.connect(lambda v: self.lbl_tctl.setText(f"Tctl Max: {v} C"))
         btn_smu = QPushButton("APLICAR SMU EM TEMPO REAL")
-        btn_smu.setStyleSheet(f"background: {ACCENT_ORANGE}; color: #111113; font-weight: bold; padding: 8px;")
+        btn_smu.setStyleSheet(f"background: {ACCENT_ORANGE}; color: #111113; font-weight: bold; padding: 8px; border: none;")
         btn_smu.clicked.connect(lambda: self.run_bg(
             f"SMU {self.sl_stapm.value()}W @ {self.sl_tctl.value()}C",
             lambda: (save_mode("custom"), run_helper("apply-smu", self.sl_stapm.value(), min(68, self.sl_stapm.value() + 6), self.sl_tctl.value(), 0, 0, 1 if self.sl_stapm.value() <= 10 else 0))
@@ -756,7 +808,7 @@ class NitroPowerWindow(QMainWindow):
         rv.addWidget(self.lbl_tctl); rv.addWidget(self.sl_tctl)
         rv.addWidget(btn_smu)
 
-        plat_row = QHBoxLayout()
+        plat_row = QHBoxLayout(); plat_row.setSpacing(6)
         b_peco = QPushButton("PLATAFORMA ECO (NVMe+WiFi+USB)")
         b_peco.clicked.connect(lambda: self.run_bg("Plataforma ECO", lambda: run_helper("set-platform", 1, 1, 1)))
         b_pfull = QPushButton("PLATAFORMA FULL (ZERO ECO)")
@@ -767,25 +819,29 @@ class NitroPowerWindow(QMainWindow):
         self.lbl_rpm = QLabel("VENTOINHAS NITRO 5: CPU -- RPM · GPU -- RPM")
         self.lbl_rpm.setStyleSheet(f"color: {SIG_CYAN}; font-family: Monospace; font-size: 11px;")
         rv.addWidget(self.lbl_rpm)
-        fan_row = QHBoxLayout()
+        fan_row = QHBoxLayout(); fan_row.setSpacing(6)
         for fm, lbl in (("AUTO", "FAN AUTO"), ("MAX", "FAN MAX"), ("CUSTOM", "FAN 60%")):
             b = QPushButton(lbl)
             b.clicked.connect(lambda _, m=fm, l=lbl: self.run_bg(l, lambda: (setattr(self.hw, "fan_mode", m), run_helper("set-fans", m, 60))))
+            self.fan_btns[fm] = b
             fan_row.addWidget(b)
         rv.addLayout(fan_row)
         ctrl_grid.addWidget(right, 50)
-        body.addLayout(ctrl_grid)
+        body.addLayout(ctrl_grid, 0)
 
-        # Rodape
+        # Rodape fixo, nunca cortado!
         self.lbl_status = QLabel("Pronto · Telemetria nativa Linux sysfs (0% wakeup GTX 1650)")
-        self.lbl_status.setStyleSheet(f"background: {BG_RECESS}; border-top: 1px solid {BORDER_LINE}; padding: 6px 14px; font-family: Monospace; font-size: 11px; color: {TXT_MUTED};")
-        outer.addWidget(self.lbl_status)
+        self.lbl_status.setFixedHeight(28)
+        self.lbl_status.setStyleSheet(f"background: {BG_RECESS}; border-top: 1px solid {BORDER_LINE}; padding: 4px 14px; font-family: Monospace; font-size: 11px; color: {TXT_MUTED};")
+        outer.addWidget(self.lbl_status, 0)
 
     def _add_meter(self, row: QHBoxLayout, title: str) -> Tuple[QLabel, QLabel]:
         c = self._card()
-        v = QVBoxLayout(c); v.setContentsMargins(12, 10, 12, 10); v.setSpacing(2)
+        c.setFixedHeight(92)
+        c.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        v = QVBoxLayout(c); v.setContentsMargins(14, 10, 14, 10); v.setSpacing(3)
         t = QLabel(title); t.setStyleSheet(f"color: {TXT_MUTED}; font-size: 10px; font-weight: bold;")
-        val = QLabel("--"); val.setStyleSheet("font-family: Monospace; font-size: 20px; font-weight: bold;")
+        val = QLabel("--"); val.setStyleSheet("font-family: Monospace; font-size: 21px; font-weight: bold;")
         sub = QLabel("--"); sub.setStyleSheet(f"color: {TXT_MUTED}; font-size: 11px;")
         v.addWidget(t); v.addWidget(val); v.addWidget(sub)
         row.addWidget(c)
@@ -813,17 +869,18 @@ class NitroPowerWindow(QMainWindow):
         self.tray.show()
 
     def _make_tray_icon(self, text: str, border_hex: str, gtx_awake: bool) -> QIcon:
-        pm = QPixmap(32, 32)
-        pm.fill(QColor("#121216"))
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(border_hex), 2.5))
-        p.drawRect(1, 1, 29, 29)
+        p.setBrush(QColor("#14151A"))
+        p.setPen(QPen(QColor(border_hex), 5.0))
+        p.drawRoundedRect(4, 4, 56, 56, 12, 12)
         if gtx_awake:
             p.setBrush(QColor(ACCENT_ORANGE)); p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(23, 3, 6, 6)
+            p.drawEllipse(44, 8, 12, 12)
         p.setPen(QColor("#FFFFFF"))
-        p.setFont(QFont("Monospace", 11 if len(text) <= 2 else 9, QFont.Weight.Bold))
+        p.setFont(QFont("Monospace", 22 if len(text) <= 2 else 17, QFont.Weight.Bold))
         p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, text)
         p.end()
         return QIcon(pm)
@@ -960,7 +1017,41 @@ class NitroPowerWindow(QMainWindow):
             b.setProperty("active", "true" if k == cur_mode else "false")
             b.style().unpolish(b); b.style().polish(b)
 
+        def _set_sub(btns: dict, active_key):
+            for bk, btn in btns.items():
+                want = "true" if bk == active_key else "false"
+                if btn.property("subactive") != want:
+                    btn.setProperty("subactive", want)
+                    btn.style().unpolish(btn); btn.style().polish(btn)
+
+        _set_sub(self.hz_btns, 144 if hz > 90 else 60)
+        _set_sub(self.core_btns, cores)
+        _set_sub(self.boost_btns, 1 if flags["boost"] else 0)
+        epp_key = (
+            "power" if flags["epp"] in ("power", "powersave")
+            else ("performance" if flags["epp"] == "performance" else "balance_power")
+        )
+        _set_sub(self.epp_btns, epp_key)
+        _set_sub(self.aspm_btns, flags["aspm"])
+        _set_sub(self.fan_btns, self.hw.fan_mode)
+
+        if not self.sl_br.isSliderDown():
+            self.sl_br.blockSignals(True)
+            self.sl_br.setValue(br)
+            self.sl_br.blockSignals(False)
+            self.lbl_br.setText(f"Brilho: {br}%")
+
         found = next((x for x in PRESETS if x.key == cur_mode), None)
+        if found and not self.sl_stapm.isSliderDown() and not self.sl_tctl.isSliderDown():
+            if smu.get("available") and smu["stapm_limit"] > 0:
+                st_v = int(round(smu["stapm_limit"]))
+                tc_v = int(round(smu["tctl_limit"])) if smu["tctl_limit"] > 0 else found.tctl_c
+            else:
+                st_v, tc_v = found.stapm_w, found.tctl_c
+            self.sl_stapm.blockSignals(True); self.sl_stapm.setValue(max(6, min(62, st_v))); self.sl_stapm.blockSignals(False)
+            self.lbl_stapm.setText(f"STAPM Limit: {self.sl_stapm.value()} W")
+            self.sl_tctl.blockSignals(True); self.sl_tctl.setValue(max(60, min(95, tc_v))); self.sl_tctl.blockSignals(False)
+            self.lbl_tctl.setText(f"Tctl Max: {self.sl_tctl.value()} C")
         self.lbl_mode.setText("AUTO" if cur_mode == "auto" else (found.title if found else "PERSONALIZADO"))
         self.lbl_ctrl.setText("[ AUTO · TOMADA/BAT ]" if cur_mode == "auto" else "[ MANUAL · TRAVADO ]")
         self.lbl_ctrl.setStyleSheet(f"color: {SIG_GREEN if cur_mode == 'auto' else ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
@@ -1023,6 +1114,10 @@ class NitroPowerWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("Nitro Power")
+    app.setDesktopFileName("nitro-power")
+    if os.path.exists(ICON_PATH):
+        app.setWindowIcon(QIcon(ICON_PATH))
     app.setQuitOnLastWindowClosed(False)
     hidden = "--tray" in sys.argv
     win = NitroPowerWindow(start_hidden=hidden)
