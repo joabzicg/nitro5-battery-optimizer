@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Sunshine RDP-Like Display & Privacy Controller for Ubuntu 24.04 GNOME Wayland.
+Sunshine RDP-Like Privacy & Display Controller for Ubuntu 24.04 GNOME Wayland (AMD Vega 6).
 - On Moonlight connect (`start`):
-  1. Enables kernel VKMS virtual display (`Virtual-1`)
-  2. Picks the best resolution & refresh rate matching SUNSHINE_CLIENT_WIDTH/HEIGHT/FPS
-  3. Disables the physical laptop screen (`eDP-1`) -> 100% black/off for RDP privacy
+  1. Saves current eDP-1 mode and backlight brightness
+  2. Matches eDP-1 refresh rate (60Hz / 144Hz) and supported resolution to Moonlight client
+  3. Turns OFF physical laptop backlight (brightness=0 + bl_power=4) so the laptop screen
+     is pitch black for privacy while amdgpu KMS stays active for zero-copy VAAPI streaming
   4. Ensures ABNT2 (br) keyboard layout is active
 - On Moonlight disconnect (`stop`):
-  1. Restores physical laptop screen (`eDP-1`) at its previous mode & brightness
-  2. Disconnects `Virtual-1` so the desktop stays single-monitor
-  3. Locks the GNOME session (`loginctl lock-session`), just like Windows RDP
+  1. Restores physical backlight and previous eDP-1 mode
+  2. Locks the GNOME session (`loginctl lock-session`), just like Windows RDP
 """
 import glob
 import json
@@ -20,7 +20,6 @@ import time
 
 STATE_FILE = "/tmp/sunshine-rdp-state.json"
 LOG_FILE = "/tmp/sunshine-rdp-display.log"
-VIRTUAL_CONN = "Virtual-1"
 PHYSICAL_PREFIX = "eDP"
 
 
@@ -35,57 +34,32 @@ def log(msg: str):
     sys.stderr.write(line)
 
 
-def find_virtual_status_path():
-    for p in sorted(glob.glob(f"/sys/class/drm/card*-{VIRTUAL_CONN}/status")):
-        return p
+def get_backlight_dir():
+    for bd in sorted(glob.glob("/sys/class/backlight/*")):
+        return bd
     return None
 
 
-def set_virtual_status(val: str) -> bool:
-    path = find_virtual_status_path()
-    if not path and val == "on":
-        subprocess.run(["sudo", "-n", "modprobe", "vkms"], capture_output=True, timeout=5)
-        time.sleep(0.4)
-        path = find_virtual_status_path()
-    if not path:
-        log(f"Virtual connector {VIRTUAL_CONN} not found in /sys/class/drm")
-        return False
+def read_int(path: str, default: int = -1) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def sudo_write(path: str, val: str):
+    if not os.path.exists(path):
+        return
     r = subprocess.run(
         ["sudo", "-n", "tee", path],
         input=f"{val}\n",
         text=True,
         capture_output=True,
-        timeout=5,
+        timeout=3,
     )
     if r.returncode != 0:
-        log(f"Failed setting {path}={val}: {r.stderr.strip()}")
-        return False
-    log(f"Set {path} -> {val}")
-    return True
-
-
-def get_backlight_paths():
-    return sorted(glob.glob("/sys/class/backlight/*"))
-
-
-def read_backlight() -> int:
-    for bd in get_backlight_paths():
-        try:
-            with open(os.path.join(bd, "brightness"), "r", encoding="utf-8") as f:
-                return int(f.read().strip())
-        except OSError:
-            pass
-    return -1
-
-
-def write_backlight(val: int):
-    if val < 0:
-        return
-    for bd in get_backlight_paths():
-        p = os.path.join(bd, "brightness")
-        if os.path.exists(p):
-            subprocess.run(["sudo", "-n", "tee", p], input=f"{val}\n", text=True, capture_output=True, timeout=3)
-            return
+        log(f"Failed writing {val} to {path}: {r.stderr.strip()}")
 
 
 def get_mutter_proxy():
@@ -109,6 +83,7 @@ def get_state(proxy):
 
 def apply_single_monitor(proxy, serial: int, conn: str, mode_id: str, scale: float = 1.0):
     from gi.repository import Gio, GLib
+    # method=1 (temporary) -> immediate apply without overwriting user monitors.xml
     params = GLib.Variant(
         "(uua(iiduba(ssa{sv}))a{sv})",
         (serial, 1, [(0, 0, float(scale), 0, True, [(conn, mode_id, {})])], {}),
@@ -116,22 +91,14 @@ def apply_single_monitor(proxy, serial: int, conn: str, mode_id: str, scale: flo
     proxy.call_sync("ApplyMonitorsConfig", params, Gio.DBusCallFlags.NONE, 4000, None)
 
 
-def pick_best_mode(modes, req_w: int, req_h: int, req_fps: int):
-    # 1. Exact WxH match -> closest FPS (prefer >= req_fps if tie)
+def pick_edp_mode(modes, req_w: int, req_h: int, req_fps: int):
+    # Match exact WxH if panel supports it; otherwise stay at native 1920x1080
     exact = [m for m in modes if m[1] == req_w and m[2] == req_h]
-    if exact:
-        return min(exact, key=lambda m: (abs(float(m[3]) - float(req_fps)), -float(m[3])))
-
-    # 2. Same aspect ratio (within 3%) -> closest resolution area, then FPS
-    req_ratio = req_w / max(1, req_h)
-    req_area = req_w * req_h
-    same_ar = [m for m in modes if abs((m[1] / max(1, m[2])) - req_ratio) <= 0.04 and m[1] >= 1280]
-    if same_ar:
-        return min(same_ar, key=lambda m: (abs(m[1] * m[2] - req_area), abs(float(m[3]) - float(req_fps))))
-
-    # 3. Closest total resolution area >= 1280w
-    big = [m for m in modes if m[1] >= 1280] or modes
-    return min(big, key=lambda m: (abs(m[1] * m[2] - req_area), abs(float(m[3]) - float(req_fps))))
+    pool = exact if exact else [m for m in modes if m[1] == 1920 and m[2] == 1080]
+    if not pool:
+        pool = modes
+    want_fps = 144.0 if req_fps > 65 else 60.0
+    return min(pool, key=lambda m: abs(float(m[3]) - want_fps))
 
 
 def ensure_abnt2():
@@ -146,62 +113,52 @@ def ensure_abnt2():
 
 
 def cmd_start():
-    req_w = int(os.environ.get("SUNSHINE_CLIENT_WIDTH", "2560") or 2560)
-    req_h = int(os.environ.get("SUNSHINE_CLIENT_HEIGHT", "1440") or 1440)
+    req_w = int(os.environ.get("SUNSHINE_CLIENT_WIDTH", "1920") or 1920)
+    req_h = int(os.environ.get("SUNSHINE_CLIENT_HEIGHT", "1080") or 1080)
     req_fps = int(os.environ.get("SUNSHINE_CLIENT_FPS", "60") or 60)
     log(f"START requested: {req_w}x{req_h}@{req_fps}")
 
-    proxy = get_mutter_proxy()
-    serial, monitors, logical, _ = get_state(proxy)
+    bd = get_backlight_dir()
+    cur_br = read_int(os.path.join(bd, "brightness"), 40000) if bd else -1
+    max_br = read_int(os.path.join(bd, "max_brightness"), 65535) if bd else 65535
+    if cur_br <= 0:
+        cur_br = max_br
 
-    # Save current physical display mode & brightness for clean restore
     phys_conn = "eDP-1"
     phys_mode = "1920x1080@144.000"
-    for minfo, modes, mprops in monitors:
-        if mprops.get("is-builtin", False) or minfo[0].startswith(PHYSICAL_PREFIX):
-            phys_conn = minfo[0]
-            for m in modes:
-                if m[6].get("is-current", False):
-                    phys_mode = m[0]
-                    break
-            break
-
-    prev_state = {
-        "phys_conn": phys_conn,
-        "phys_mode": phys_mode,
-        "brightness": read_backlight(),
-    }
-    if not os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(prev_state, f)
-
-    # Enable VKMS Virtual-1
-    if not set_virtual_status("on"):
-        log("Aborting virtual switch (Virtual-1 unavailable)")
-        return
-
-    # Wait for Mutter to register Virtual-1
-    virt_modes = None
-    for _ in range(25):
-        serial, monitors, logical, _ = get_state(proxy)
-        for minfo, modes, _ in monitors:
-            if minfo[0] == VIRTUAL_CONN and modes:
-                virt_modes = modes
+    try:
+        proxy = get_mutter_proxy()
+        serial, monitors, _, _ = get_state(proxy)
+        edp_modes = None
+        for minfo, modes, mprops in monitors:
+            if mprops.get("is-builtin", False) or minfo[0].startswith(PHYSICAL_PREFIX):
+                phys_conn = minfo[0]
+                edp_modes = modes
+                for m in modes:
+                    if m[6].get("is-current", False):
+                        phys_mode = m[0]
+                        break
                 break
-        if virt_modes:
-            break
-        time.sleep(0.15)
 
-    if not virt_modes:
-        log("Timed out waiting for Mutter to detect Virtual-1")
-        return
+        if not os.path.exists(STATE_FILE):
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"phys_conn": phys_conn, "phys_mode": phys_mode, "brightness": cur_br}, f)
 
-    best = pick_best_mode(virt_modes, req_w, req_h, req_fps)
-    log(f"Switching Mutter to ONLY {VIRTUAL_CONN} mode={best[0]} ({best[1]}x{best[2]}@{best[3]:.2f}Hz) — blanking {phys_conn}")
-    apply_single_monitor(proxy, serial, VIRTUAL_CONN, best[0], scale=1.0)
+        if edp_modes:
+            best = pick_edp_mode(edp_modes, req_w, req_h, req_fps)
+            if best[0] != phys_mode:
+                log(f"Setting {phys_conn} mode -> {best[0]}")
+                apply_single_monitor(proxy, serial, phys_conn, best[0], scale=1.0)
+    except Exception as e:
+        log(f"Mutter mode check warning: {e}")
+
+    # Turn OFF physical laptop backlight (pitch black privacy, zero-copy KMS stays alive!)
+    if bd:
+        log(f"Blanking laptop backlight ({bd}: brightness=0, bl_power=4, saved={cur_br})")
+        sudo_write(os.path.join(bd, "brightness"), "0")
+        sudo_write(os.path.join(bd, "bl_power"), "4")
+
     ensure_abnt2()
-    # Small pause so Sunshine KMS enumerates the new active Virtual-1 cleanly
-    time.sleep(0.4)
     log("START completed cleanly")
 
 
@@ -215,28 +172,37 @@ def cmd_stop(lock_screen: bool = True):
         except Exception:
             pass
 
+    bd = get_backlight_dir()
+    if bd:
+        max_br = read_int(os.path.join(bd, "max_brightness"), 65535)
+        restore_br = prev.get("brightness", -1)
+        if restore_br <= 0:
+            restore_br = max_br
+        log(f"Restoring laptop backlight ({bd}: bl_power=0, brightness={restore_br})")
+        sudo_write(os.path.join(bd, "bl_power"), "0")
+        sudo_write(os.path.join(bd, "brightness"), str(restore_br))
+
     try:
         proxy = get_mutter_proxy()
         serial, monitors, _, _ = get_state(proxy)
         phys_conn = prev["phys_conn"]
         phys_mode = prev["phys_mode"]
-        # Validate mode still exists on physical monitor
+        cur_mode = None
         for minfo, modes, mprops in monitors:
             if minfo[0] == phys_conn or mprops.get("is-builtin", False):
                 phys_conn = minfo[0]
+                for m in modes:
+                    if m[6].get("is-current", False):
+                        cur_mode = m[0]
                 ids = [m[0] for m in modes]
                 if phys_mode not in ids and ids:
                     phys_mode = ids[0]
                 break
-        log(f"Restoring physical display {phys_conn} mode={phys_mode}")
-        apply_single_monitor(proxy, serial, phys_conn, phys_mode, scale=1.0)
+        if phys_mode and phys_mode != cur_mode:
+            log(f"Restoring {phys_conn} mode -> {phys_mode}")
+            apply_single_monitor(proxy, serial, phys_conn, phys_mode, scale=1.0)
     except Exception as e:
-        log(f"Error restoring physical display via Mutter: {e}")
-
-    if prev.get("brightness", -1) > 0:
-        write_backlight(prev["brightness"])
-
-    set_virtual_status("off")
+        log(f"Error restoring physical mode: {e}")
 
     try:
         if os.path.exists(STATE_FILE):
