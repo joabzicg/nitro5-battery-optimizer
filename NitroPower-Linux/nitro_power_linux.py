@@ -12,6 +12,7 @@ Port nativo em PyQt6 com a mesma estetica Matte Carbon + Nitro Orange do NitroPo
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -258,8 +259,35 @@ class LinuxHw:
                 return int(round(100.0 * int(cur) / int(mx)))
         return 50
 
+    def _mutter_get_state(self):
+        try:
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            proxy = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.NONE, None,
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                None,
+            )
+            return proxy, proxy.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NONE, 2000, None).unpack()
+        except Exception:
+            return None, None
+
     def read_hz(self) -> int:
-        # Tenta xrandr (funciona em X11 e XWayland)
+        # 1) Nativo GNOME Wayland via org.gnome.Mutter.DisplayConfig
+        _, state = self._mutter_get_state()
+        if state:
+            try:
+                _, monitors, _, _ = state
+                for mon_info, modes, props in monitors:
+                    if props.get("is-builtin", False) or mon_info[0].startswith("eDP"):
+                        for mode in modes:
+                            if mode[6].get("is-current", False):
+                                return int(round(float(mode[3])))
+            except Exception:
+                pass
+        # 2) Fallback xrandr (X11 / XWayland)
         if shutil.which("xrandr"):
             try:
                 r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
@@ -270,35 +298,82 @@ class LinuxHw:
                 pass
         return 60
 
-    def set_hz(self, hz: int):
-        # 1) GNOME Wayland (gdctl no Ubuntu 24.10+ / gnome-randr / xrandr no X11)
+    def set_hz(self, hz: int) -> bool:
+        # 1) Nativo GNOME Wayland via org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig
+        proxy, state = self._mutter_get_state()
+        if proxy and state:
+            try:
+                from gi.repository import Gio, GLib
+                serial, monitors, logical_monitors, _ = state
+                builtin_conn = None
+                target_mode_id = None
+                cur_w, cur_h = 1920, 1080
+                current_modes = {}
+                for mon_info, modes, props in monitors:
+                    conn = mon_info[0]
+                    for m in modes:
+                        if m[6].get("is-current", False):
+                            current_modes[conn] = m[0]
+                            if props.get("is-builtin", False) or conn.startswith("eDP"):
+                                builtin_conn = conn
+                                cur_w, cur_h = m[1], m[2]
+                    if props.get("is-builtin", False) or conn.startswith("eDP"):
+                        builtin_conn = conn
+                        candidates = [m for m in modes if m[1] == cur_w and m[2] == cur_h]
+                        if candidates:
+                            best = min(candidates, key=lambda m: abs(float(m[3]) - float(hz)))
+                            target_mode_id = best[0]
+                if builtin_conn and target_mode_id:
+                    new_logical = []
+                    for lx, ly, scale, transform, primary, mon_list, _lprops in logical_monitors:
+                        cfg_mons = []
+                        for minfo in mon_list:
+                            conn = minfo[0]
+                            mid = target_mode_id if conn == builtin_conn else current_modes.get(conn)
+                            if mid:
+                                cfg_mons.append((conn, mid, {}))
+                        if cfg_mons:
+                            new_logical.append((lx, ly, scale, transform, primary, cfg_mons))
+                    params = GLib.Variant(
+                        "(uua(iiduba(ssa{sv}))a{sv})",
+                        (serial, 1, new_logical, {}),
+                    )
+                    proxy.call_sync("ApplyMonitorsConfig", params, Gio.DBusCallFlags.NONE, 3000, None)
+                    return True
+            except Exception:
+                pass
+        # 2) Fallback X11 / gnome-randr
         if shutil.which("xrandr") and os.environ.get("XDG_SESSION_TYPE") != "wayland":
             try:
                 r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
                 out_m = re.search(r"^(\S+)\s+connected", r.stdout, re.MULTILINE)
                 if out_m:
                     subprocess.run(["xrandr", "--output", out_m.group(1), "--mode", "1920x1080", "--rate", str(hz)], capture_output=True, timeout=3)
-                    return
+                    return True
             except Exception:
                 pass
         if shutil.which("gnome-randr"):
             try:
                 subprocess.run(["gnome-randr", "modify", "eDP-1", "--mode", f"1920x1080@{hz}"], capture_output=True, timeout=3)
+                return True
             except Exception:
                 pass
+        return False
 
     def read_smu(self, force: bool = False) -> dict:
         now = time.monotonic()
         if force or (now - self._last_smu_ts >= 1.5):
             self._last_smu_ts = now
             res = run_helper("read-smu")
-            if res.get("available"):
+            if res.get("available") or res.get("lockdown"):
                 self._last_smu = res
         return self._last_smu
 
     def read_sys_flags(self) -> dict:
         boost = read_file("/sys/devices/system/cpu/cpufreq/boost", "1") == "1"
-        epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_power")
+        epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "")
+        if not epp:
+            epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "schedutil")
         aspm_raw = read_file("/sys/module/pcie_aspm/parameters/policy", "[default]")
         m = re.search(r"\[([^\]]+)\]", aspm_raw)
         aspm = m.group(1) if m else "default"
@@ -903,7 +978,11 @@ class NitroPowerWindow(QMainWindow):
         apu_w = smu["fast_value"] if smu.get("available") and smu["fast_value"] >= 0 else (smu["stapm_value"] if smu.get("available") else round(1.8 + cpu_pct * 0.08, 1))
         self.m_apu.setText(f"{apu_w:.1f} W")
         t_show = smu["tctl_value"] if smu.get("available") and smu["tctl_value"] > 0 else temp_c
-        lim_show = f"Teto {int(smu['stapm_limit'])}W" if smu.get("available") and smu["stapm_limit"] > 0 else "SMU"
+        lim_show = (
+            f"Teto {int(smu['stapm_limit'])}W"
+            if smu.get("available") and smu["stapm_limit"] > 0
+            else ("Lockdown SB" if smu.get("lockdown") else "SMU")
+        )
         self.m_apu_sub.setText(f"{t_show:.1f} C · {lim_show}")
 
         self.m_bat.setText(f"{bat['pct']}%" if bat["ac"] else f"~{bat['hours']:.1f} h")

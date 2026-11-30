@@ -77,7 +77,16 @@ def cmd_read_smu():
 
     def _run():
         r = subprocess.run([RYZENADJ, "-i"], capture_output=True, text=True, timeout=4)
-        return parse_ryzenadj(r.stdout + "\n" + r.stderr)
+        combined = (r.stdout or "") + "\n" + (r.stderr or "")
+        res = parse_ryzenadj(combined)
+        if not res["available"]:
+            low = combined.lower()
+            if "secure boot" in low or "permission" in low or "not writeable" in low or "os_access" in low:
+                res["lockdown"] = True
+                res["error"] = "Secure Boot / kernel lockdown bloqueou acesso SMU (precisa ryzen_smu assinado MOK ou Secure Boot OFF)"
+            else:
+                res["error"] = combined.strip()[:240]
+        return res
 
     print(json.dumps(with_smu_lock(_run)))
 
@@ -105,7 +114,13 @@ def cmd_apply_smu(stapm_w: int, fast_w: int, tctl_c: int, tdc_a: int, edc_a: int
 
     def _run():
         r = subprocess.run(args, capture_output=True, text=True, timeout=5)
-        return {"ok": r.returncode == 0, "rc": r.returncode}
+        out = {"ok": r.returncode == 0, "rc": r.returncode}
+        if r.returncode != 0:
+            err = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+            out["error"] = err[:240]
+            if any(k in err.lower() for k in ("secure boot", "permission", "not writeable", "os_access")):
+                out["lockdown"] = True
+        return out
 
     print(json.dumps(with_smu_lock(_run)))
 
@@ -145,14 +160,31 @@ def cmd_set_epp(epp_mode: str):
     valid = {"power", "balance_power", "balance_performance", "performance"}
     if epp_mode not in valid:
         epp_mode = "balance_power"
-    gov = "performance" if epp_mode == "performance" else "powersave"
-    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-        write_sysfs(p, gov)
-    cnt = 0
-    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
-        if write_sysfs(p, epp_mode):
-            cnt += 1
-    print(json.dumps({"ok": True, "epp": epp_mode, "gov": gov, "updated": cnt}))
+    epp_paths = glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference")
+    if epp_paths:
+        # amd-pstate-epp
+        gov = "performance" if epp_mode == "performance" else "powersave"
+        for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            write_sysfs(p, gov)
+        cnt = 0
+        for p in epp_paths:
+            if write_sysfs(p, epp_mode):
+                cnt += 1
+        print(json.dumps({"ok": True, "driver": "amd-pstate-epp", "epp": epp_mode, "gov": gov, "updated": cnt}))
+    else:
+        # acpi-cpufreq (padrao no Ryzen 5 4600H Renoir sem amd_pstate=active)
+        gov_map = {
+            "power": "powersave",
+            "balance_power": "schedutil",
+            "balance_performance": "schedutil",
+            "performance": "performance",
+        }
+        gov = gov_map.get(epp_mode, "schedutil")
+        cnt = 0
+        for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            if write_sysfs(p, gov):
+                cnt += 1
+        print(json.dumps({"ok": True, "driver": "acpi-cpufreq", "epp": epp_mode, "gov": gov, "updated": cnt}))
 
 
 def cmd_set_aspm(policy: str):
@@ -208,15 +240,21 @@ def cmd_set_fans(mode: str, pct: int = 50):
     # Suporta acer-wmi / linuwu_sense / hwmon pwm (se driver presente no kernel)
     pct = max(20, min(100, pct))
     # 1) linuwu_sense / acer-wmi predator/nitro sysfs
-    nitro_fan = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/nitro_sense/fan_speed"
-    if os.path.exists(nitro_fan):
+    fan_candidates = [
+        "/sys/devices/platform/acer-wmi/nitro_sense/fan_speed",
+        "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/nitro_sense/fan_speed",
+        "/sys/devices/platform/acer-wmi/predator_sense/fan_speed",
+        "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/predator_sense/fan_speed",
+    ]
+    nitro_fan = next((p for p in fan_candidates if os.path.exists(p)), None)
+    if nitro_fan:
         if mode == "AUTO":
             ok = write_sysfs(nitro_fan, "0,0")
         elif mode == "MAX":
             ok = write_sysfs(nitro_fan, "100,100")
         else:
             ok = write_sysfs(nitro_fan, f"{pct},{pct}")
-        print(json.dumps({"ok": ok, "backend": "linuwu_sense", "mode": mode, "pct": pct}))
+        print(json.dumps({"ok": ok, "backend": "linuwu_sense", "mode": mode, "pct": pct, "path": nitro_fan}))
         return
 
     # 2) acer-wmi fan_speed / hwmon pwm generico

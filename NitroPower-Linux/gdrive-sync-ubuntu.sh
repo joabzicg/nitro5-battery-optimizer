@@ -30,7 +30,7 @@ fi
 mkdir -p "$HOME/GoogleDrive" "$HOME/Joab" "$HOME/.config/systemd/user"
 
 # 2. Opcional: se existir C:\Users\xfalc\Joab montado do SSD do Windows, copia pro ~/Joab local pra evitar baixar 20GB!
-WIN_JOAB=$(find /media /mnt -maxdepth 4 -type d -path "*/Users/xfalc/Joab" 2>/dev/null | head -n 1 || true)
+WIN_JOAB=$(find /media /mnt -maxdepth 6 -type d -path "*/Users/xfalc/Joab" 2>/dev/null | head -n 1 || true)
 if [ -n "$WIN_JOAB" ] && [ -z "$(ls -A "$HOME/Joab" 2>/dev/null)" ]; then
     echo ">>> Achada copia local do Windows em $WIN_JOAB! Copiando pro $HOME/Joab (zero download)..."
     rsync -a --info=progress2 "$WIN_JOAB/" "$HOME/Joab/"
