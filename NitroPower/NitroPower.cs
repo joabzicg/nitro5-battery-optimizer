@@ -898,7 +898,7 @@ namespace NitroPower
         {
             SetManualMode("auto");
             BatteryInfo b = ReadBattery();
-            PresetDef target = (!b.AcOnline || b.EnergySaver) ? Presets[1] : Presets[3];
+            PresetDef target = (!b.AcOnline || b.EnergySaver) ? Presets[1] : Presets[4];
             // Aplica instantaneo o perfil correspondente sem travar em manual
             SetActiveScheme(target.Scheme);
             Guid sc = GetActiveScheme();
@@ -1171,6 +1171,9 @@ namespace NitroPower
         private TelemetrySnapshot _lastSnap;
         private Style _darkBtnStyle;
         private bool _isHiddenMode;
+        private bool? _lastAcOnline = null;
+        private string _preAcModeKey = "eco_agil";
+        private bool _acAutoMonstroActive = false;
 
         private static MediaBrush BrushHex(string hex)
         {
@@ -1257,6 +1260,8 @@ namespace NitroPower
             };
             StateChanged += delegate { UpdateAdaptiveRate(); };
             IsVisibleChanged += delegate { UpdateAdaptiveRate(); };
+            Closed += delegate { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged; };
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
             // Leitura inicial rapida (in-process libryzenadj.dll ~0.3ms!)
             double dummyP; int dummyM;
@@ -1808,8 +1813,62 @@ namespace NitroPower
             b.Foreground = active ? TextPrimary : TextMuted;
         }
 
-        private void TriggerModeSwitch(string key, string label)
+        private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
         {
+            if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    BatteryInfo b = NativeHw.ReadBattery();
+                    CheckAcAutoMonstro(b.AcOnline);
+                }));
+            }
+        }
+
+        private void CheckAcAutoMonstro(bool acOnline)
+        {
+            if (!_lastAcOnline.HasValue)
+            {
+                _lastAcOnline = acOnline;
+                return;
+            }
+            if (_lastAcOnline.Value == acOnline) return;
+            _lastAcOnline = acOnline;
+
+            if (acOnline)
+            {
+                // Conectou o carregador: independente da trava manual, ativa MONSTRO automaticamente!
+                string cur = NativeHw.GetManualMode();
+                if (string.IsNullOrEmpty(cur) || cur == "monstro" || cur == "desempenho") cur = "eco_agil";
+                _preAcModeKey = cur;
+                _acAutoMonstroActive = true;
+                TriggerModeSwitch("monstro", "MONSTRO (AC AUTO)", true);
+            }
+            else
+            {
+                // Desconectou o carregador: volta pro modo anterior de bateria pra nao drenar em 60W/144Hz
+                string cur = NativeHw.GetManualMode();
+                if (_acAutoMonstroActive || cur == "monstro" || cur == "desempenho")
+                {
+                    _acAutoMonstroActive = false;
+                    string back = string.IsNullOrEmpty(_preAcModeKey) ? "eco_agil" : _preAcModeKey;
+                    if (back == "auto")
+                    {
+                        TriggerModeSwitch("auto", "AUTO (BATERIA)", true);
+                    }
+                    else
+                    {
+                        PresetDef p = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == back; });
+                        if (p != null) TriggerModeSwitch(p.Key, p.Title + " (BATERIA)", true);
+                        else TriggerModeSwitch("eco_agil", "ECO AGIL (BATERIA)", true);
+                    }
+                }
+            }
+        }
+
+        private void TriggerModeSwitch(string key, string label, bool fromAcEvent = false)
+        {
+            if (!fromAcEvent) _acAutoMonstroActive = false;
             // Feedback instantaneo na UI (<10ms!)
             _smuTouched = false;
             HighlightModeButton(key);
@@ -1909,6 +1968,7 @@ namespace NitroPower
                     TelemetrySnapshot slim = new TelemetrySnapshot();
                     slim.Time = DateTime.Now;
                     slim.Battery = NativeHw.ReadBattery();
+                    CheckAcAutoMonstro(slim.Battery.AcOnline);
                     NativeHw.ReadGtxState(out slim.GtxState, out slim.GtxAwake);
                     slim.DisplayHz = NativeHw.GetDisplayHz();
                     slim.DetectedModeLabel = _lastSnap != null ? _lastSnap.DetectedModeLabel : "NITRO POWER";
@@ -1919,6 +1979,7 @@ namespace NitroPower
                 // Janela visivel: le SMU in-process em ~0.3ms (zero subprocesso!)
                 NativeHw.ReadSmuLocked();
                 TelemetrySnapshot s = NativeHw.CollectSnapshot();
+                CheckAcAutoMonstro(s.Battery.AcOnline);
                 _lastSnap = s;
 
                 // Historico pro osciloscopio (Bateria W, APU W, CPU %, Hora)

@@ -3,8 +3,9 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-// "Destravao": troca o formato da saida padrao (ex. 48k -> 44.1k) e volta ao original.
-// Isso obriga o motor de audio a reabrir o canal com a placa (pin KS) sem matar os apps.
+// "Destravao" ultra-rapido: reaplica o formato atual da saida padrao via IPolicyConfig
+// (~3-8 ms, praticamente imperceptivel ao ouvido, sem fechar apps).
+// Se precisar (ex: fallback se glitches continuarem), troca a taxa e volta em 25 ms.
 public static class SoftReset
 {
     [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -40,7 +41,6 @@ public static class SoftReset
         var e = (IMMDeviceEnumerator)new MMDeviceEnumerator(); IMMDevice d; e.GetDefaultAudioEndpoint(0, 1, out d); string id; d.GetId(out id); return id;
     }
 
-    // Lista "processo:estado" das sessoes de audio da saida padrao (estado 1 = tocando)
     public static string Sessions()
     {
         var e = (IMMDeviceEnumerator)new MMDeviceEnumerator(); IMMDevice d; e.GetDefaultAudioEndpoint(0, 1, out d);
@@ -65,6 +65,21 @@ public static class SoftReset
         return p;
     }
 
+    // Reaplicacao instantanea (~3-8 ms): reaplica o formato atual direto sem testar taxas nem dormir.
+    public static string RunFast(string id)
+    {
+        var pc = (IPolicyConfig)new PolicyConfigClient();
+        IntPtr dev, mix;
+        int hr = pc.GetDeviceFormat(id, false, out dev); if (hr != 0) return "GetDeviceFormat 0x" + hr.ToString("X");
+        hr = pc.GetMixFormat(id, out mix); if (hr != 0) return "GetMixFormat 0x" + hr.ToString("X");
+        int rate = Marshal.ReadInt32(dev, 4);
+        IntPtr devOrig = Clone(dev, rate), mixOrig = Clone(mix, rate);
+        int h2 = pc.SetDeviceFormat(id, devOrig, mixOrig);
+        Marshal.FreeCoTaskMem(devOrig); Marshal.FreeCoTaskMem(mixOrig);
+        return string.Format("fast {0}Hz reaplicado (0x{1:X})", rate, h2);
+    }
+
+    // Destravao completo (fallback): troca taxa e volta em 25 ms.
     public static string Run(string id)
     {
         var pc = (IPolicyConfig)new PolicyConfigClient();
@@ -73,18 +88,20 @@ public static class SoftReset
         hr = pc.GetMixFormat(id, out mix); if (hr != 0) return "GetMixFormat 0x" + hr.ToString("X");
         int rate = Marshal.ReadInt32(dev, 4);
         IntPtr devOrig = Clone(dev, rate), mixOrig = Clone(mix, rate);
-        // tenta uma taxa alternativa aceita pela saida (Bluetooth costuma aceitar so uma)
-        int used = 0; int h1 = 0;
+        int used = 0;
         foreach (int alt in new[] { 44100, 48000, 96000, 32000 })
         {
             if (alt == rate) continue;
-            h1 = pc.SetDeviceFormat(id, Clone(dev, alt), Clone(mix, alt));
+            IntPtr dAlt = Clone(dev, alt), mAlt = Clone(mix, alt);
+            int h1 = pc.SetDeviceFormat(id, dAlt, mAlt);
+            Marshal.FreeCoTaskMem(dAlt); Marshal.FreeCoTaskMem(mAlt);
             if (h1 == 0) { used = alt; break; }
         }
-        if (used != 0) Thread.Sleep(150);
+        if (used != 0) Thread.Sleep(25);
         int h2 = pc.SetDeviceFormat(id, devOrig, mixOrig);
+        Marshal.FreeCoTaskMem(devOrig); Marshal.FreeCoTaskMem(mixOrig);
         return used != 0
-            ? string.Format("formato {0} -> {1} -> {0} (volta 0x{2:X})", rate, used, h2)
-            : string.Format("formato {0} reaplicado (sem taxa alternativa; 0x{1:X})", rate, h2);
+            ? string.Format("full {0}->{1}->{0} (0x{2:X})", rate, used, h2)
+            : string.Format("full {0}Hz reaplicado (0x{1:X})", rate, h2);
     }
 }
