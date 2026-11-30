@@ -118,6 +118,8 @@ namespace NitroPower
         public static readonly string RyzenAdjExe = @"C:\Users\xfalc\Scripts\Energia\ryzenadj\ryzenadj.exe";
         public static readonly string ManualModeFile = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Energia\manual-mode.txt");
+        public static readonly string DetectPausedFile = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Energia\detect-paused.txt");
 
         public static readonly Guid PlanoEquilibrado = new Guid("381b4222-f694-41f0-9685-ff5bb260df2e");
         public static readonly Guid PlanoAltoDesemp = new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
@@ -386,6 +388,28 @@ namespace NitroPower
                 string dir = System.IO.Path.GetDirectoryName(ManualModeFile);
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(ManualModeFile, string.IsNullOrEmpty(modeKey) ? "auto" : modeKey);
+            }
+            catch { }
+        }
+
+        public static bool IsDetectionPaused()
+        {
+            try
+            {
+                if (!File.Exists(DetectPausedFile)) return false;
+                return File.ReadAllText(DetectPausedFile).Trim() == "1";
+            }
+            catch { return false; }
+        }
+
+        public static void SetDetectionPaused(bool paused)
+        {
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(DetectPausedFile);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                if (paused) File.WriteAllText(DetectPausedFile, "1");
+                else if (File.Exists(DetectPausedFile)) File.Delete(DetectPausedFile);
             }
             catch { }
         }
@@ -1174,6 +1198,9 @@ namespace NitroPower
         private bool? _lastAcOnline = null;
         private string _preAcModeKey = "eco_agil";
         private bool _acAutoMonstroActive = false;
+        private bool _detectPaused = false;
+        private Button _btnToggleDetect;
+        private WinForms.ToolStripMenuItem _trayDetectItem;
         private int _uiTickCount = 0;
 
         private static MediaBrush BrushHex(string hex)
@@ -1245,6 +1272,7 @@ namespace NitroPower
             FontFamily = new System.Windows.Media.FontFamily("Segoe UI");
 
             _darkBtnStyle = CreateDarkButtonStyle();
+            _detectPaused = NativeHw.IsDetectionPaused();
             SourceInitialized += delegate { ApplyWin11DarkTitleBar(); };
 
             BuildUi();
@@ -1278,11 +1306,12 @@ namespace NitroPower
             UpdateAdaptiveRate();
             RefreshTick();
 
-            // Garante que apos boot/reinicio o EC da Acer (22.5W padrao) seja imediatamente sobrescrito pelo modo salvo!
+            // Garante que apos boot/reinicio o EC da Acer (22.5W padrao) seja imediatamente sobrescrito pelo modo salvo (exceto se deteccao pausada)!
             Task.Run(delegate
             {
                 try
                 {
+                    if (_detectPaused) return;
                     BatteryInfo b = NativeHw.ReadBattery();
                     string cur = NativeHw.GetManualMode();
                     if (b.AcOnline)
@@ -1364,8 +1393,23 @@ namespace NitroPower
 
             StackPanel mbRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(mbRight, 1);
+            _btnToggleDetect = new Button
+            {
+                Style = _darkBtnStyle,
+                FontFamily = MonoFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Padding = new Thickness(10, 4, 10, 4),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                ToolTip = "Pausa/Retoma a rotina automatica de deteccao (tomada/bateria, boot, resume e auto-energia.ps1) para testes livres"
+            };
+            _btnToggleDetect.Click += delegate { ToggleDetectionPaused(); };
+            UpdateDetectButtonVisual();
             _lblControlBadge = MakeBadge("AUTOMATICO", SignalGreen);
             _lblAdminBadge = MakeBadge(NativeHw.IsAdmin ? "ADMIN · SMU OK" : "MODO USUARIO", NativeHw.IsAdmin ? SignalGreen : SignalAmber);
+            mbRight.Children.Add(_btnToggleDetect);
+            mbRight.Children.Add(new Border { Width = 10 });
             mbRight.Children.Add(_lblControlBadge);
             mbRight.Children.Add(new Border { Width = 10 });
             mbRight.Children.Add(_lblAdminBadge);
@@ -1836,6 +1880,46 @@ namespace NitroPower
             b.Foreground = active ? TextPrimary : TextMuted;
         }
 
+        private void ToggleDetectionPaused()
+        {
+            _detectPaused = !_detectPaused;
+            NativeHw.SetDetectionPaused(_detectPaused);
+            UpdateDetectButtonVisual();
+            if (_lblStatusMsg != null)
+            {
+                _lblStatusMsg.Text = _detectPaused
+                    ? "ROTINA DE DETECCAO PAUSADA (tomada/bateria, boot, resume e auto-energia.ps1 suspensos para teste)"
+                    : "Rotina de deteccao REATIVADA (tomada -> MONSTRO | bateria -> modo eco)";
+            }
+        }
+
+        private void UpdateDetectButtonVisual()
+        {
+            if (_btnToggleDetect != null)
+            {
+                if (_detectPaused)
+                {
+                    _btnToggleDetect.Content = "DETECCAO: PAUSADA";
+                    _btnToggleDetect.Background = BrushHex("#3B1418");
+                    _btnToggleDetect.BorderBrush = SignalRed;
+                    _btnToggleDetect.Foreground = SignalRed;
+                }
+                else
+                {
+                    _btnToggleDetect.Content = "DETECCAO: ON";
+                    _btnToggleDetect.Background = BgRecess;
+                    _btnToggleDetect.BorderBrush = SignalGreen;
+                    _btnToggleDetect.Foreground = SignalGreen;
+                }
+            }
+            if (_trayDetectItem != null)
+            {
+                _trayDetectItem.Text = _detectPaused
+                    ? "Deteccao Automatica: PAUSADA (clique p/ ativar)"
+                    : "Deteccao Automatica: ON (clique p/ pausar)";
+            }
+        }
+
         private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
         {
             if (e.Mode == Microsoft.Win32.PowerModes.StatusChange)
@@ -1848,12 +1932,14 @@ namespace NitroPower
             }
             else if (e.Mode == Microsoft.Win32.PowerModes.Resume)
             {
+                if (_detectPaused) return;
                 // Acordou da suspensao: EC da Acer reseta pra 22.5W, entao reaplica uma unica vez o modo salvo
                 Task.Run(delegate
                 {
                     try
                     {
                         Thread.Sleep(1500);
+                        if (_detectPaused) return;
                         BatteryInfo b = NativeHw.ReadBattery();
                         string cur = NativeHw.GetManualMode();
                         if (b.AcOnline)
@@ -1882,6 +1968,9 @@ namespace NitroPower
             }
             if (_lastAcOnline.Value == acOnline) return;
             _lastAcOnline = acOnline;
+
+            // Se a rotina de deteccao estiver pausada pelo usuario, nao muda modo automaticamente!
+            if (_detectPaused) return;
 
             if (acOnline)
             {
@@ -2459,6 +2548,9 @@ namespace NitroPower
                 menu.Items.Add(cp.Title + " (" + cp.Sub + ")", null, delegate { TriggerModeSwitch(cp.Key, cp.Title); });
             }
             menu.Items.Add(new WinForms.ToolStripSeparator());
+            _trayDetectItem = new WinForms.ToolStripMenuItem("", null, delegate { Dispatcher.Invoke((Action)delegate { ToggleDetectionPaused(); }); });
+            menu.Items.Add(_trayDetectItem);
+            UpdateDetectButtonVisual();
             menu.Items.Add("Matar Apps Pesados", null, delegate { NativeHw.KillBatteryHogs(); });
             menu.Items.Add("Sair", null, delegate
             {

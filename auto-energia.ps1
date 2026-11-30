@@ -15,9 +15,11 @@ $logDir = Join-Path $env:LOCALAPPDATA 'Energia'
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir 'auto-energia.log'
 $manualModeFile = Join-Path $logDir 'manual-mode.txt'
+$detectPausedFile = Join-Path $logDir 'detect-paused.txt'
 function Test-ManualOverride {
-    if (-not (Test-Path $manualModeFile)) { return $false }
     try {
+        if ((Test-Path $detectPausedFile) -and ((Get-Content $detectPausedFile -Raw -ErrorAction SilentlyContinue).Trim() -eq '1')) { return $true }
+        if (-not (Test-Path $manualModeFile)) { return $false }
         $v = (Get-Content $manualModeFile -Raw -ErrorAction SilentlyContinue).Trim()
         return ($v -and $v -ne 'auto')
     } catch { return $false }
