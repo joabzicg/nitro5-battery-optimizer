@@ -86,6 +86,8 @@ namespace NitroPower
         public bool NvmeEco;
         public int EsThresh;
         public string FanMode = "AUTO";
+        public int CpuFanRpm = -1;
+        public int GpuFanRpm = -1;
         public string SchemeName = "Equilibrado";
         public string DetectedModeKey = "eco_agil";
         public string DetectedModeLabel = "ECO AGIL";
@@ -109,6 +111,10 @@ namespace NitroPower
         public int Epp;
         public int Aspm;
         public bool IgpuOnly;
+        public bool EsOn;
+        public bool NvmeEco;
+        public uint WifiPs;
+        public bool UsbSusp;
         public Guid Scheme;
         public Guid Overlay;
     }
@@ -889,19 +895,20 @@ namespace NitroPower
 
         public static List<PresetDef> Presets = new List<PresetDef>
         {
-            new PresetDef { Key="eco_ultra", Title="ECO ULTRA", Sub="8W · 4c · 60Hz", StapmW=8, FastW=9, TctlC=68, TdcA=22, EdcA=30, PowerSaving=true, Hz=60, Brightness=15, Cores=4, Boost=0, Epp=75, Aspm=2, IgpuOnly=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
-            new PresetDef { Key="eco_agil", Title="ECO AGIL", Sub="9W · 4c · 60Hz", StapmW=9, FastW=10, TctlC=72, TdcA=24, EdcA=32, PowerSaving=false, Hz=60, Brightness=20, Cores=4, Boost=0, Epp=35, Aspm=2, IgpuOnly=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
-            new PresetDef { Key="equilibrado", Title="EQUILIBRADO", Sub="25W · 6c · 60Hz", StapmW=25, FastW=30, TctlC=82, TdcA=45, EdcA=65, PowerSaving=false, Hz=60, Brightness=50, Cores=6, Boost=2, Epp=35, Aspm=1, IgpuOnly=false, Scheme=PlanoEquilibrado, Overlay=OverlayEquilibrado },
-            new PresetDef { Key="desempenho", Title="DESEMPENHO", Sub="55W · 6c · 144Hz", StapmW=55, FastW=62, TctlC=92, TdcA=75, EdcA=110, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=10, Aspm=0, IgpuOnly=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
-            new PresetDef { Key="monstro", Title="MONSTRO", Sub="60W · 95C · 144Hz", StapmW=60, FastW=68, TctlC=95, TdcA=80, EdcA=120, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=0, Aspm=0, IgpuOnly=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
+            new PresetDef { Key="eco_ultra", Title="ECO ULTRA", Sub="8W · 4c · 60Hz", StapmW=8, FastW=9, TctlC=68, TdcA=22, EdcA=30, PowerSaving=true, Hz=60, Brightness=15, Cores=4, Boost=0, Epp=75, Aspm=2, IgpuOnly=true, EsOn=true, NvmeEco=true, WifiPs=3u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
+            new PresetDef { Key="eco_agil", Title="ECO AGIL", Sub="9W · 4c · 60Hz", StapmW=9, FastW=10, TctlC=72, TdcA=24, EdcA=32, PowerSaving=false, Hz=60, Brightness=20, Cores=4, Boost=0, Epp=35, Aspm=2, IgpuOnly=true, EsOn=false, NvmeEco=true, WifiPs=2u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
+            new PresetDef { Key="equilibrado", Title="EQUILIBRADO", Sub="25W · 6c · 60Hz", StapmW=25, FastW=30, TctlC=82, TdcA=45, EdcA=65, PowerSaving=false, Hz=60, Brightness=50, Cores=6, Boost=2, Epp=35, Aspm=1, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=2u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEquilibrado },
+            new PresetDef { Key="desempenho", Title="DESEMPENHO", Sub="55W · 6c · 144Hz", StapmW=55, FastW=62, TctlC=92, TdcA=75, EdcA=110, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=10, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
+            new PresetDef { Key="monstro", Title="MONSTRO", Sub="60W · 95C · 144Hz", StapmW=60, FastW=68, TctlC=95, TdcA=80, EdcA=120, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=0, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
         };
 
-        public static void ApplyPreset(PresetDef p)
+        private static void ApplyPresetInternal(PresetDef p, bool applyBrightness)
         {
-            SetManualMode(p.Key);
             SetActiveScheme(p.Scheme);
             Guid sc = GetActiveScheme();
             int cpPct = (p.Cores == 2) ? 34 : (p.Cores == 3) ? 50 : (p.Cores == 4) ? 67 : (p.Cores == 5) ? 84 : 100;
+
+            // 1. Processador, PCIe e GPU
             WritePowerBoth(sc, SubProcessor, SetCpMax, (uint)cpPct);
             WritePowerBoth(sc, SubProcessor, SetCpMin, (uint)(p.Cores < 6 ? 0 : 100));
             WritePowerBoth(sc, SubProcessor, SetBoostMode, (uint)p.Boost);
@@ -909,13 +916,50 @@ namespace NitroPower
             WritePowerBoth(sc, SubPciExpress, SetAspm, (uint)p.Aspm);
             WritePowerBoth(sc, SubGraphics, SetGpuPref, (uint)(p.IgpuOnly ? 1 : 0));
             WritePowerBoth(sc, SubAmdSlider, SetAmdSlider, (uint)(p.IgpuOnly ? 0 : 3));
+
+            // 2. Subsistemas da Plataforma (coerencia total por modo: ZERO economia no DESEMPENHO/MONSTRO!)
+            WritePowerBoth(sc, SubDisk, SetAhciLpm, (uint)(p.NvmeEco ? 2 : 0));
+            WritePowerBoth(sc, SubDisk, SetNvmeNoppme, (uint)(p.NvmeEco ? 1 : 0));
+            WritePowerBoth(sc, SubDisk, SetNvme1Idle, (uint)(p.NvmeEco ? 100 : 200));
+            WritePowerBoth(sc, SubDisk, SetNvme2Idle, (uint)(p.NvmeEco ? 100 : 2000));
+            WritePowerBoth(sc, SubDisk, SetNvme1Lat, (uint)(p.NvmeEco ? 50 : 0));
+            WritePowerBoth(sc, SubDisk, SetNvme2Lat, (uint)(p.NvmeEco ? 50 : 0));
+            WritePowerBoth(sc, SubWifi, SetWifiPs, Math.Min(3u, p.WifiPs));
+            WritePowerBoth(sc, SubUsb, SetUsbSusp, (uint)(p.UsbSusp ? 1 : 0));
+
+            // 3. Economia de Bateria do Windows (ES): aplica no esquema atual e limpa no Equilibrado se OFF
+            Guid subEs = SubEnergySaver, thEs = SetEsThreshold, polEs = SetEsPolicy;
+            uint esThVal = p.EsOn ? 100u : 0u;
+            uint esPolVal = p.EsOn ? 1u : 0u;
+            PowerWriteDCValueIndex(IntPtr.Zero, ref sc, ref subEs, ref thEs, esThVal);
+            PowerWriteDCValueIndex(IntPtr.Zero, ref sc, ref subEs, ref polEs, esPolVal);
+            if (!p.EsOn && sc != PlanoEquilibrado)
+            {
+                Guid eq = PlanoEquilibrado;
+                PowerWriteDCValueIndex(IntPtr.Zero, ref eq, ref subEs, ref thEs, 0u);
+                PowerWriteDCValueIndex(IntPtr.Zero, ref eq, ref subEs, ref polEs, 0u);
+            }
+
             SetActiveScheme(sc);
             SetPowerOverlay(p.Overlay);
             SetNvidiaIgpuGlobal(p.IgpuOnly);
             SetDisplayHz(p.Hz);
-            SetBrightness(p.Brightness);
+            if (applyBrightness) SetBrightness(p.Brightness);
+
+            // 4. Protecao termica: se estava com fan travado baixo em MANUAL e subiu p/ DESEMPENHO/MONSTRO, volta p/ AUTO
+            if ((p.Key == "desempenho" || p.Key == "monstro") && CurrentFanMode.StartsWith("CUSTOM"))
+            {
+                SetAcerFans("AUTO", 0);
+            }
+
             ApplySmuLocked(p.StapmW, p.FastW, p.TctlC, p.TdcA, p.EdcA, p.PowerSaving);
             ReadSmuLocked();
+        }
+
+        public static void ApplyPreset(PresetDef p)
+        {
+            SetManualMode(p.Key);
+            ApplyPresetInternal(p, true);
         }
 
         public static void ApplyAutoMode()
@@ -923,22 +967,7 @@ namespace NitroPower
             SetManualMode("auto");
             BatteryInfo b = ReadBattery();
             PresetDef target = (!b.AcOnline || b.EnergySaver) ? Presets[1] : Presets[4];
-            // Aplica instantaneo o perfil correspondente sem travar em manual
-            SetActiveScheme(target.Scheme);
-            Guid sc = GetActiveScheme();
-            int cpPct = (target.Cores == 4) ? 67 : 100;
-            WritePowerBoth(sc, SubProcessor, SetCpMax, (uint)cpPct);
-            WritePowerBoth(sc, SubProcessor, SetCpMin, (uint)(target.Cores < 6 ? 0 : 100));
-            WritePowerBoth(sc, SubProcessor, SetBoostMode, (uint)target.Boost);
-            WritePowerBoth(sc, SubProcessor, SetEpp, (uint)target.Epp);
-            WritePowerBoth(sc, SubPciExpress, SetAspm, (uint)target.Aspm);
-            WritePowerBoth(sc, SubGraphics, SetGpuPref, (uint)(target.IgpuOnly ? 1 : 0));
-            SetActiveScheme(sc);
-            SetPowerOverlay(target.Overlay);
-            SetNvidiaIgpuGlobal(target.IgpuOnly);
-            SetDisplayHz(target.Hz);
-            ApplySmuLocked(target.StapmW, target.FastW, target.TctlC, target.TdcA, target.EdcA, target.PowerSaving);
-            ReadSmuLocked();
+            ApplyPresetInternal(target, false);
         }
 
         public static int KillBatteryHogs()
@@ -989,7 +1018,41 @@ namespace NitroPower
             Guid sub = SubEnergySaver, th = SetEsThreshold, pol = SetEsPolicy;
             PowerWriteDCValueIndex(IntPtr.Zero, ref sc, ref sub, ref th, (uint)(on ? 100 : 0));
             PowerWriteDCValueIndex(IntPtr.Zero, ref sc, ref sub, ref pol, (uint)(on ? 1 : 0));
+            if (!on && sc != PlanoEquilibrado)
+            {
+                Guid eq = PlanoEquilibrado;
+                PowerWriteDCValueIndex(IntPtr.Zero, ref eq, ref sub, ref th, 0u);
+                PowerWriteDCValueIndex(IntPtr.Zero, ref eq, ref sub, ref pol, 0u);
+            }
             SetActiveScheme(sc);
+        }
+
+        private static int _cachedCpuRpm = -1, _cachedGpuRpm = -1;
+        private static DateTime _lastRpmRead = DateTime.MinValue;
+
+        public static void ReadAcerFanRpm(out int cpuRpm, out int gpuRpm)
+        {
+            if ((DateTime.UtcNow - _lastRpmRead).TotalSeconds < 3.0)
+            {
+                cpuRpm = _cachedCpuRpm; gpuRpm = _cachedGpuRpm; return;
+            }
+            _lastRpmRead = DateTime.UtcNow;
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"root\WMI", "SELECT * FROM AcerGamingFunction"))
+                {
+                    foreach (ManagementObject obj in s.Get())
+                    {
+                        object r1 = obj.InvokeMethod("GetGamingSysInfo", new object[] { (uint)0x0201 });
+                        object r2 = obj.InvokeMethod("GetGamingSysInfo", new object[] { (uint)0x0601 });
+                        if (r1 != null) _cachedCpuRpm = (int)((Convert.ToUInt64(r1) >> 8) & 0xFFFF);
+                        if (r2 != null) _cachedGpuRpm = (int)((Convert.ToUInt64(r2) >> 8) & 0xFFFF);
+                        break;
+                    }
+                }
+            }
+            catch { }
+            cpuRpm = _cachedCpuRpm; gpuRpm = _cachedGpuRpm;
         }
 
         public static bool SetAcerFans(string mode, int customPct)
@@ -1076,6 +1139,7 @@ namespace NitroPower
             int es = ReadPowerVal(sc, SubEnergySaver, SetEsThreshold, false);
             s.EsThresh = (es >= 0) ? es : 0;
             s.FanMode = CurrentFanMode;
+            ReadAcerFanRpm(out s.CpuFanRpm, out s.GpuFanRpm);
 
             // Detecta modo real atual com precisao
             string manual = GetManualMode();
@@ -1152,7 +1216,7 @@ namespace NitroPower
         private Button[] _boostBtns = new Button[3];
         private Button[] _aspmBtns = new Button[3];
         private Slider _slBright, _slEpp, _slStapm, _slFast, _slTctl, _slFan;
-        private TextBlock _tBright, _tEpp, _tStapm, _tFast, _tTctl, _tSmuReadout, _tFanPct;
+        private TextBlock _tBright, _tEpp, _tStapm, _tFast, _tTctl, _tSmuReadout, _tFanPct, _tFanRpm;
         private bool _smuPowerSaving;
         private bool _smuTouched;
         private bool _syncingUi;
@@ -1351,7 +1415,7 @@ namespace NitroPower
             // 1. Status Bar (Rodape tecnico)
             Border statusBar = new Border { Background = BgRecess, BorderBrush = BorderLine, BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(16, 7, 16, 7) };
             DockPanel statusDock = new DockPanel();
-            _lblStatusMsg = new TextBlock { Text = "Pronto · Telemetria 0.8s nativa Win32 (0% wakeup GTX 1650)", FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 12, Foreground = TextMuted };
+            _lblStatusMsg = new TextBlock { Text = "Pronto · Telemetria nativa in-process (0% wakeup GTX 1650)", FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 12, Foreground = TextMuted };
             statusDock.Children.Add(_lblStatusMsg);
             statusBar.Child = statusDock;
             DockPanel.SetDock(statusBar, Dock.Bottom);
@@ -1567,7 +1631,11 @@ namespace NitroPower
             fanRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             StackPanel fLeft = new StackPanel();
-            fLeft.Children.Add(new TextBlock { Text = "VENTOINHAS NITRO 5 (CPU + GPU)", FontSize = 11, Foreground = TextMuted, Margin = new Thickness(0, 0, 0, 4) });
+            Grid fLeftHead = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            fLeftHead.Children.Add(new TextBlock { Text = "VENTOINHAS NITRO 5 (CPU + GPU)", FontSize = 11, Foreground = TextMuted });
+            _tFanRpm = new TextBlock { Text = "CPU -- RPM · GPU -- RPM", FontFamily = MonoFont, FontSize = 11, Foreground = SignalCyan, HorizontalAlignment = HorizontalAlignment.Right };
+            fLeftHead.Children.Add(_tFanRpm);
+            fLeft.Children.Add(fLeftHead);
             UniformGrid gFan = new UniformGrid { Columns = 3 };
             _btnFanAuto = MakeSegBtn("AUTO", delegate { RunAsync("Ventoinhas -> AUTO", delegate { NativeHw.SetAcerFans("AUTO", 0); }); });
             _btnFanMax = MakeSegBtn("MAX / TURBO", delegate { RunAsync("Ventoinhas -> MAX TURBO", delegate { NativeHw.SetAcerFans("MAX", 100); }); });
@@ -1576,14 +1644,17 @@ namespace NitroPower
             fLeft.Children.Add(gFan);
             fanRow.Children.Add(fLeft);
 
-            StackPanel fRight = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom };
+            StackPanel fRight = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 8, 0) };
             Grid.SetColumn(fRight, 2);
             Grid fHead = new Grid();
-            fHead.Children.Add(new TextBlock { Text = "VELOCIDADE MANUAL DAS VENTOINHAS (MODO MANUAL)", FontSize = 11, Foreground = TextMuted });
-            _tFanPct = new TextBlock { Text = "50%", FontFamily = MonoFont, FontWeight = FontWeights.Bold, FontSize = 12, Foreground = TextPrimary, HorizontalAlignment = HorizontalAlignment.Right };
+            fHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            fHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            fHead.Children.Add(new TextBlock { Text = "VELOCIDADE MANUAL DAS VENTOINHAS (MODO MANUAL)", FontSize = 11, Foreground = TextMuted, TextTrimming = TextTrimming.CharacterEllipsis });
+            _tFanPct = new TextBlock { Text = "50%", FontFamily = MonoFont, FontWeight = FontWeights.Bold, FontSize = 12, Foreground = TextPrimary, Margin = new Thickness(10, 0, 2, 0), HorizontalAlignment = HorizontalAlignment.Right };
+            Grid.SetColumn(_tFanPct, 1);
             fHead.Children.Add(_tFanPct);
             fRight.Children.Add(fHead);
-            _slFan = new Slider { Minimum = 20, Maximum = 100, Value = 50, TickFrequency = 5, IsSnapToTickEnabled = true, Margin = new Thickness(0, 4, 0, 2) };
+            _slFan = new Slider { Minimum = 20, Maximum = 100, Value = 50, TickFrequency = 5, IsSnapToTickEnabled = true, Margin = new Thickness(0, 4, 2, 2) };
             _slFan.ValueChanged += delegate { _tFanPct.Text = ((int)_slFan.Value) + "%"; };
             _slFan.PreviewMouseLeftButtonUp += delegate { int p = (int)_slFan.Value; RunAsync("Ventoinhas -> MANUAL " + p + "%", delegate { NativeHw.SetAcerFans("CUSTOM", p); }); };
             fRight.Children.Add(_slFan);
@@ -1608,32 +1679,6 @@ namespace NitroPower
             }
             sp.Children.Add(new TextBlock { Text = label, FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, VerticalAlignment = VerticalAlignment.Center });
             return sp;
-        }
-
-        private void ToggleMaximize()
-        {
-            if (WindowState == WindowState.Maximized)
-            {
-                WindowState = WindowState.Normal;
-            }
-            else
-            {
-                MaxHeight = SystemParameters.WorkArea.Height + 14;
-                WindowState = WindowState.Maximized;
-            }
-        }
-
-        private Button MakeWinBtn(string text, Action onClick)
-        {
-            Button b = new Button
-            {
-                Content = text, Width = 46, Height = 44, Background = MediaBrushes.Transparent, Foreground = TextMuted,
-                BorderThickness = new Thickness(0), FontSize = 14, Cursor = Cursors.Hand
-            };
-            b.Click += delegate { onClick(); };
-            b.MouseEnter += delegate { b.Background = BgPlate; b.Foreground = TextPrimary; };
-            b.MouseLeave += delegate { b.Background = MediaBrushes.Transparent; b.Foreground = TextMuted; };
-            return b;
         }
 
         private TextBlock MakeBadge(string text, MediaBrush fg)
@@ -2015,16 +2060,24 @@ namespace NitroPower
             Stopwatch sw = Stopwatch.StartNew();
             Task.Run(delegate
             {
+                PresetDef applied = null;
                 if (key == "auto") NativeHw.ApplyAutoMode();
                 else
                 {
-                    PresetDef p = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == key; });
-                    if (p != null) NativeHw.ApplyPreset(p);
+                    applied = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == key; });
+                    if (applied != null) NativeHw.ApplyPreset(applied);
                 }
                 sw.Stop();
                 Dispatcher.Invoke(delegate
                 {
-                    _lblStatusMsg.Text = string.Format("Modo {0} aplicado em {1} ms!", label, sw.ElapsedMilliseconds);
+                    string extra = "";
+                    if (applied != null)
+                    {
+                        string plat = (!applied.EsOn && !applied.NvmeEco && applied.WifiPs == 0 && !applied.UsbSusp) ? "Plataforma FULL" : (applied.EsOn ? "Plataforma ECO MAX" : "Plataforma ECO");
+                        extra = string.Format("  ·  {0}W/{1}C · {2}c · {3}Hz · {4}", applied.StapmW, applied.TctlC, applied.Cores, applied.Hz, plat);
+                    }
+                    _lblStatusMsg.Text = string.Format("Modo {0} aplicado em {1} ms{2}", label, sw.ElapsedMilliseconds, extra);
+                    _uiTickCount = 0; // forca redesenho imediato do breakdown tambem
                     RefreshTick();
                 });
             });
@@ -2207,6 +2260,10 @@ namespace NitroPower
                 StyleSeg(_btnFanAuto, s.FanMode == "AUTO");
                 StyleSeg(_btnFanMax, s.FanMode == "MAX");
                 StyleSeg(_btnFanCustom, s.FanMode.StartsWith("CUSTOM"));
+                if (_tFanRpm != null && s.CpuFanRpm >= 0)
+                {
+                    _tFanRpm.Text = string.Format("CPU {0} RPM · GPU {1} RPM", s.CpuFanRpm, Math.Max(0, s.GpuFanRpm));
+                }
 
                 DrawWaveform();
                 if (_uiTickCount % 2 == 1) DrawBreakdown(s);
