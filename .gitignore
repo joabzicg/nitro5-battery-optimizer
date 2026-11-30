@@ -21,3 +21,6 @@ ryzenadj/
 NitroPower/*.exe
 NitroPower/*.dll
 NitroPower/*.sys
+
+__pycache__/
+*.pyc

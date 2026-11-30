@@ -865,7 +865,8 @@ class NitroPowerWindow(QMainWindow):
         t_txt = "AC" if bat["ac"] else str(int(round(bat["watts"])))
         t_col = SIG_BLUE if bat["ac"] else (SIG_GREEN if bat["watts"] <= 15.5 else SIG_AMBER if bat["watts"] <= 20.0 else SIG_RED)
         self.tray.setIcon(self._make_tray_icon(t_txt, t_col, gtx_awake and not bat["ac"]))
-        self.tray.setToolTip(f"Nitro Power | {'AC' if bat['ac'] else f'-{bat[\"watts\"]:.1f}W (~{bat[\"hours\"]:.1f}h)'} | Bat {bat['pct']}% | GTX {gtx_str}")
+        w_lbl = "AC" if bat["ac"] else f"-{bat['watts']:.1f}W (~{bat['hours']:.1f}h)"
+        self.tray.setToolTip(f"Nitro Power | {w_lbl} | Bat {bat['pct']}% | GTX {gtx_str}")
 
         if not self.isVisible() or self.isMinimized():
             self.timer.setInterval(3000)
