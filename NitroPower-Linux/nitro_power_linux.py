@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""
+Nitro Power for Linux (Ubuntu 24.04) — Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)
+Port nativo em PyQt6 com a mesma estetica Matte Carbon + Nitro Orange do NitroPower Windows:
+- Telemetria nativa sysfs (0% wakeup GTX 1650 via runtime_status) + SMU via ryzenadj
+- Osciloscopio ao vivo (Bat W, APU W, CPU %) + Composicao da potencia (5 subsistemas)
+- 6 modos atomicos (AUTO, ECO ULTRA 8W, ECO AGIL 9W, EQUILIBRADO 25W, DESEMPENHO 55W, MONSTRO 60W)
+- Auto-MONSTRO ao conectar o carregador + retorno ao modo bateria ao desconectar
+- Botao DETECCAO: ON / PAUSADA + System Tray dinamico com Watts ao vivo
+- Controles finos: Hz (Wayland/X11), Brilho, Nucleos, Boost, EPP, ASPM, Plataforma, SMU e Ventoinhas Acer
+"""
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, pyqtSignal, QObject
+from PyQt6.QtGui import (
+    QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QAction
+)
+from PyQt6.QtWidgets import (
+    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu,
+    QPushButton, QScrollArea, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget
+)
+
+HELPER = "/usr/local/sbin/nitro-power-helper"
+STATE_DIR = os.path.expanduser("~/.local/share/nitro-power")
+MODE_FILE = os.path.join(STATE_DIR, "manual-mode.txt")
+PAUSED_FILE = os.path.join(STATE_DIR, "detect-paused.txt")
+
+# Paleta identica ao Nitro Power Windows (Matte Carbon + Nitro Orange)
+BG_CHASSIS = "#111113"
+BG_PLATE = "#19191D"
+BG_RECESS = "#0D0D10"
+BORDER_LINE = "#2A2A32"
+ACCENT_ORANGE = "#FF5722"
+ACCENT_ORANGE_DIM = "#381B14"
+SIG_GREEN = "#22C55E"
+SIG_AMBER = "#F59E0B"
+SIG_RED = "#EF4444"
+SIG_BLUE = "#60A5FA"
+SIG_GOLD = "#FBBF24"
+SIG_CYAN = "#38BDF8"
+SIG_VIOLET = "#A78BFA"
+TXT_PRIMARY = "#F4F4F5"
+TXT_MUTED = "#8E8E98"
+
+
+@dataclass
+class Preset:
+    key: str
+    title: str
+    sub: str
+    stapm_w: int
+    fast_w: int
+    tctl_c: int
+    tdc_a: int
+    edc_a: int
+    power_saving: bool
+    hz: int
+    brightness: int
+    cores: int
+    boost: bool
+    epp: str
+    aspm: str
+    nvme_eco: bool
+    wifi_eco: bool
+    usb_eco: bool
+    pp_profile: str
+
+
+PRESETS: List[Preset] = [
+    Preset("eco_ultra", "ECO ULTRA", "8W · 4c · 60Hz", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, True, True, "power-saver"),
+    Preset("eco_agil", "ECO AGIL", "9W · 4c · 60Hz", 9, 10, 72, 24, 32, False, 60, 20, 4, False, "balance_power", "powersupersave", True, True, True, "power-saver"),
+    Preset("equilibrado", "EQUILIBRADO", "25W · 6c · 60Hz", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced"),
+    Preset("desempenho", "DESEMPENHO", "55W · 6c · 144Hz", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
+    Preset("monstro", "MONSTRO", "60W · 95C · 144Hz", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
+]
+
+
+def read_file(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def run_helper(*args) -> dict:
+    if not os.path.exists(HELPER):
+        return {"ok": False, "error": "helper nao instalado"}
+    try:
+        r = subprocess.run(["sudo", "-n", HELPER, *[str(a) for a in args]], capture_output=True, text=True, timeout=6)
+        txt = (r.stdout or "").strip()
+        return json.loads(txt) if txt.startswith("{") else {"ok": r.returncode == 0}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def get_saved_mode() -> str:
+    v = read_file(MODE_FILE, "auto").strip()
+    return v or "auto"
+
+
+def save_mode(key: str):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(MODE_FILE, "w", encoding="utf-8") as f:
+        f.write(key or "auto")
+
+
+def is_detect_paused() -> bool:
+    return read_file(PAUSED_FILE, "0") == "1"
+
+
+def set_detect_paused(paused: bool):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if paused:
+        with open(PAUSED_FILE, "w", encoding="utf-8") as f:
+            f.write("1")
+    elif os.path.exists(PAUSED_FILE):
+        try:
+            os.remove(PAUSED_FILE)
+        except OSError:
+            pass
+
+
+class LinuxHw:
+    def __init__(self):
+        self._prev_cpu: Optional[Tuple[int, int]] = None
+        self._bat_dir = self._find_battery()
+        self._ac_dir = self._find_ac()
+        self._gtx_pci = self._find_gtx_pci()
+        self._last_smu = {"available": False, "stapm_limit": -1, "stapm_value": -1, "fast_limit": -1, "fast_value": -1, "tctl_limit": -1, "tctl_value": -1}
+        self._last_smu_ts = 0.0
+        self.fan_mode = "AUTO"
+
+    @staticmethod
+    def _find_battery() -> Optional[str]:
+        for p in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+            return p
+        return None
+
+    @staticmethod
+    def _find_ac() -> Optional[str]:
+        for p in sorted(glob.glob("/sys/class/power_supply/A*")):
+            if read_file(os.path.join(p, "type")) == "Mains":
+                return p
+        return None
+
+    @staticmethod
+    def _find_gtx_pci() -> Optional[str]:
+        for dev in glob.glob("/sys/bus/pci/devices/*"):
+            if read_file(os.path.join(dev, "vendor")).lower() == "0x10de":
+                cls = read_file(os.path.join(dev, "class")).lower()
+                if cls.startswith("0x03"):  # VGA / 3D controller
+                    return dev
+        return None
+
+    def read_battery(self) -> dict:
+        ac = False
+        if self._ac_dir:
+            ac = read_file(os.path.join(self._ac_dir, "online")) == "1"
+        if not self._bat_dir:
+            return {"ac": ac, "charging": False, "watts": 0.0, "pct": 100, "volt": 0.0, "rem_wh": 0.0, "full_wh": 60.8, "hours": 0.0}
+        status = read_file(os.path.join(self._bat_dir, "status"))
+        charging = status == "Charging"
+        if status in ("Charging", "Full", "Not charging") and not self._ac_dir:
+            ac = True
+        pct = int(read_file(os.path.join(self._bat_dir, "capacity"), "0") or 0)
+        volt_uv = int(read_file(os.path.join(self._bat_dir, "voltage_now"), "0") or 0)
+        volt = volt_uv / 1e6
+        p_uw = read_file(os.path.join(self._bat_dir, "power_now"))
+        if p_uw.isdigit():
+            watts = int(p_uw) / 1e6
+        else:
+            c_ua = int(read_file(os.path.join(self._bat_dir, "current_now"), "0") or 0)
+            watts = abs(c_ua * volt_uv) / 1e12
+        e_now = int(read_file(os.path.join(self._bat_dir, "energy_now"), "0") or 0)
+        e_full = int(read_file(os.path.join(self._bat_dir, "energy_full"), "0") or 0)
+        if e_now == 0:
+            q_now = int(read_file(os.path.join(self._bat_dir, "charge_now"), "0") or 0)
+            q_full = int(read_file(os.path.join(self._bat_dir, "charge_full"), "0") or 0)
+            rem_wh = (q_now * volt) / 1e6
+            full_wh = (q_full * volt) / 1e6
+        else:
+            rem_wh = e_now / 1e6
+            full_wh = e_full / 1e6
+        hours = (rem_wh / watts) if (not ac and watts > 0.5) else 0.0
+        return {"ac": ac, "charging": charging, "watts": watts, "pct": pct, "volt": volt, "rem_wh": rem_wh, "full_wh": full_wh, "hours": hours}
+
+    def read_gtx(self) -> Tuple[str, bool]:
+        if not self._gtx_pci:
+            return ("N/A", False)
+        st = read_file(os.path.join(self._gtx_pci, "power", "runtime_status"), "unknown")
+        if st == "suspended":
+            return ("D3 SLEEP", False)
+        if st == "active":
+            return ("D0 ATIVA", True)
+        return (st.upper(), False)
+
+    def read_cpu(self) -> Tuple[float, int, int]:
+        pct = 0.0
+        try:
+            line = read_file("/proc/stat").splitlines()[0].split()
+            vals = [int(x) for x in line[1:9]]
+            idle = vals[3] + vals[4]
+            total = sum(vals)
+            if self._prev_cpu:
+                dt = total - self._prev_cpu[0]
+                di = idle - self._prev_cpu[1]
+                if dt > 0:
+                    pct = max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+            self._prev_cpu = (total, idle)
+        except Exception:
+            pass
+        freqs = []
+        online = 0
+        for cpud in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"):
+            on_p = os.path.join(cpud, "online")
+            if not os.path.exists(on_p) or read_file(on_p) == "1":
+                online += 1
+                f = read_file(os.path.join(cpud, "cpufreq", "scaling_cur_freq"))
+                if f.isdigit():
+                    freqs.append(int(f) // 1000)
+        mhz = int(sum(freqs) / len(freqs)) if freqs else 0
+        cores = max(1, min(6, (online + 1) // 2))
+        return (pct, mhz, cores)
+
+    def read_temp_and_fans(self) -> Tuple[float, int, int]:
+        temp_c = 0.0
+        cpu_rpm, gpu_rpm = -1, -1
+        for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+            name = read_file(os.path.join(hw, "name")).lower()
+            if name in ("k10temp", "amdgpu"):
+                t = read_file(os.path.join(hw, "temp1_input"))
+                if t.isdigit() and (name == "k10temp" or temp_c == 0.0):
+                    temp_c = int(t) / 1000.0
+            if "acer" in name:
+                f1 = read_file(os.path.join(hw, "fan1_input"))
+                f2 = read_file(os.path.join(hw, "fan2_input"))
+                if f1.isdigit():
+                    cpu_rpm = int(f1)
+                if f2.isdigit():
+                    gpu_rpm = int(f2)
+        return (temp_c, cpu_rpm, gpu_rpm)
+
+    def read_brightness(self) -> int:
+        for bd in glob.glob("/sys/class/backlight/*"):
+            cur = read_file(os.path.join(bd, "brightness"))
+            mx = read_file(os.path.join(bd, "max_brightness"))
+            if cur.isdigit() and mx.isdigit() and int(mx) > 0:
+                return int(round(100.0 * int(cur) / int(mx)))
+        return 50
+
+    def read_hz(self) -> int:
+        # Tenta xrandr (funciona em X11 e XWayland)
+        if shutil.which("xrandr"):
+            try:
+                r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
+                m = re.search(r"(\d+\.\d+)\*", r.stdout)
+                if m:
+                    return int(round(float(m.group(1))))
+            except Exception:
+                pass
+        return 60
+
+    def set_hz(self, hz: int):
+        # 1) GNOME Wayland (gdctl no Ubuntu 24.10+ / gnome-randr / xrandr no X11)
+        if shutil.which("xrandr") and os.environ.get("XDG_SESSION_TYPE") != "wayland":
+            try:
+                r = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=2)
+                out_m = re.search(r"^(\S+)\s+connected", r.stdout, re.MULTILINE)
+                if out_m:
+                    subprocess.run(["xrandr", "--output", out_m.group(1), "--mode", "1920x1080", "--rate", str(hz)], capture_output=True, timeout=3)
+                    return
+            except Exception:
+                pass
+        if shutil.which("gnome-randr"):
+            try:
+                subprocess.run(["gnome-randr", "modify", "eDP-1", "--mode", f"1920x1080@{hz}"], capture_output=True, timeout=3)
+            except Exception:
+                pass
+
+    def read_smu(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        if force or (now - self._last_smu_ts >= 1.5):
+            self._last_smu_ts = now
+            res = run_helper("read-smu")
+            if res.get("available"):
+                self._last_smu = res
+        return self._last_smu
+
+    def read_sys_flags(self) -> dict:
+        boost = read_file("/sys/devices/system/cpu/cpufreq/boost", "1") == "1"
+        epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "balance_power")
+        aspm_raw = read_file("/sys/module/pcie_aspm/parameters/policy", "[default]")
+        m = re.search(r"\[([^\]]+)\]", aspm_raw)
+        aspm = m.group(1) if m else "default"
+        nvmes = glob.glob("/sys/block/nvme*/device/power/control")
+        nvme_eco = all(read_file(p) == "auto" for p in nvmes) if nvmes else False
+        usbs = glob.glob("/sys/bus/usb/devices/*/power/control")
+        usb_eco = sum(1 for p in usbs if read_file(p) == "auto") > len(usbs) // 2 if usbs else False
+        return {"boost": boost, "epp": epp, "aspm": aspm, "nvme_eco": nvme_eco, "usb_eco": usb_eco}
+
+    def apply_preset(self, p: Preset, lock_manual: bool = True, apply_brightness: bool = True):
+        if lock_manual:
+            save_mode(p.key)
+        run_helper("set-cores", p.cores)
+        run_helper("set-boost", 1 if p.boost else 0)
+        run_helper("set-epp", p.epp)
+        run_helper("set-aspm", p.aspm)
+        run_helper("set-platform", 1 if p.nvme_eco else 0, 1 if p.wifi_eco else 0, 1 if p.usb_eco else 0)
+        if apply_brightness:
+            run_helper("set-brightness", p.brightness)
+        if shutil.which("powerprofilesctl"):
+            subprocess.run(["powerprofilesctl", "set", p.pp_profile], capture_output=True, timeout=3)
+        self.set_hz(p.hz)
+        if p.key in ("desempenho", "monstro") and self.fan_mode.startswith("CUSTOM"):
+            run_helper("set-fans", "AUTO", 0)
+            self.fan_mode = "AUTO"
+        run_helper("apply-smu", p.stapm_w, p.fast_w, p.tctl_c, p.tdc_a, p.edc_a, 1 if p.power_saving else 0)
+        self.read_smu(force=True)
+
+    def apply_auto(self):
+        save_mode("auto")
+        bat = self.read_battery()
+        target = PRESETS[4] if bat["ac"] else PRESETS[1]
+        self.apply_preset(target, lock_manual=False, apply_brightness=False)
+
+
+class OscilloscopeWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(175)
+        self.hist_w: List[float] = []
+        self.hist_apu: List[float] = []
+        self.hist_cpu: List[float] = []
+        self.hist_t: List[str] = []
+
+    def push(self, bat_w: float, apu_w: float, cpu_pct: float, ts: str):
+        self.hist_w.append(bat_w)
+        self.hist_apu.append(apu_w)
+        self.hist_cpu.append(cpu_pct)
+        self.hist_t.append(ts)
+        if len(self.hist_w) > 160:
+            self.hist_w.pop(0); self.hist_apu.pop(0); self.hist_cpu.pop(0); self.hist_t.pop(0)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        W, H = self.width(), self.height()
+        p.fillRect(0, 0, W, H, QColor(BG_RECESS))
+
+        pad_l, pad_r, pad_t, pad_b = 42, 40, 12, 22
+        pw, ph = W - pad_l - pad_r, H - pad_t - pad_b
+        if pw < 40 or ph < 30:
+            return
+        if len(self.hist_w) < 2:
+            p.setPen(QColor(TXT_MUTED))
+            p.setFont(QFont("Monospace", 10))
+            p.drawText(pad_l + 10, pad_t + ph // 2, "Coletando telemetria ao vivo...")
+            return
+
+        peak = max([20.0] + self.hist_w + self.hist_apu)
+        max_w = 25.0 if peak <= 22 else 30.0 if peak <= 27 else 40.0 if peak <= 36 else 50.0 if peak <= 46 else 70.0
+
+        # Grid + labels
+        p.setFont(QFont("Monospace", 8))
+        for i in range(5):
+            frac = i / 4.0
+            y = pad_t + (1.0 - frac) * ph
+            p.setPen(QPen(QColor("#202028"), 1))
+            p.drawLine(int(pad_l), int(y), int(pad_l + pw), int(y))
+            p.setPen(QColor(TXT_MUTED))
+            p.drawText(4, int(y + 4), f"{int(round(max_w * frac))}W")
+            p.setPen(QColor(SIG_BLUE))
+            p.drawText(int(pad_l + pw + 5), int(y + 4), f"{int(frac * 100)}%")
+
+        # Meta 15W
+        if max_w >= 16:
+            y15 = pad_t + (1.0 - 15.0 / max_w) * ph
+            pen15 = QPen(QColor(SIG_GREEN), 1.2, Qt.PenStyle.DashLine)
+            p.setPen(pen15)
+            p.drawLine(int(pad_l), int(y15), int(pad_l + pw), int(y15))
+
+        n = len(self.hist_w)
+        dx = pw / max(1, n - 1)
+
+        def draw_series(vals: List[float], scale: float, color: str, width: float, fill: bool = False):
+            path = QPainterPath()
+            for i, v in enumerate(vals):
+                x = pad_l + i * dx
+                y = pad_t + (1.0 - max(0.0, min(scale, v)) / scale) * ph
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            if fill:
+                fp = QPainterPath(path)
+                fp.lineTo(pad_l + (n - 1) * dx, pad_t + ph)
+                fp.lineTo(pad_l, pad_t + ph)
+                fp.closeSubpath()
+                grad = QLinearGradient(0, pad_t, 0, pad_t + ph)
+                c1 = QColor(color); c1.setAlpha(65)
+                c2 = QColor(color); c2.setAlpha(4)
+                grad.setColorAt(0.0, c1); grad.setColorAt(1.0, c2)
+                p.fillPath(fp, grad)
+            p.setPen(QPen(QColor(color), width))
+            p.drawPath(path)
+
+        draw_series(self.hist_cpu, 100.0, SIG_BLUE, 1.3)
+        draw_series(self.hist_apu, max_w, SIG_GOLD, 1.6)
+        draw_series(self.hist_w, max_w, ACCENT_ORANGE, 2.2, fill=True)
+
+        p.setPen(QColor(TXT_MUTED))
+        p.drawText(pad_l, H - 5, self.hist_t[0])
+        p.drawText(W - 95, H - 5, f"{self.hist_t[-1]} (agora)")
+
+
+class BreakdownWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(175)
+        self.items: List[Tuple[str, float, str]] = []
+        self.total = 0.0
+        self.tip = "Coletando telemetria..."
+        self.tip_color = SIG_GREEN
+
+    def update_data(self, items, total: float, tip: str, tip_color: str):
+        self.items = items
+        self.total = total
+        self.tip = tip
+        self.tip_color = tip_color
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        W, H = self.width(), self.height()
+        p.fillRect(0, 0, W, H, QColor(BG_RECESS))
+        if not self.items:
+            return
+
+        # Barra empilhada topo
+        bx, by, bw, bh = 8, 6, W - 16, 12
+        p.fillRect(bx, by, bw, bh, QColor("#1F1F26"))
+        tot = max(0.1, sum(x[1] for x in self.items))
+        cx = float(bx)
+        for _, val, col in self.items:
+            sw = (val / tot) * bw
+            if sw >= 1:
+                p.fillRect(QRectF(cx, by, sw, bh), QColor(col))
+                cx += sw
+
+        y = 30
+        p.setFont(QFont("Monospace", 9))
+        for label, val, col in self.items:
+            pct = int(round(100.0 * val / tot))
+            p.setPen(QColor(col))
+            p.drawText(10, y + 10, f"● {label}")
+            p.setPen(QColor(TXT_PRIMARY))
+            p.drawText(W - 95, y + 10, f"{val:.1f}W ({pct}%)")
+            # mini bar
+            p.fillRect(10, y + 15, W - 20, 4, QColor("#23232C"))
+            fw = max(2, int((val / tot) * (W - 20))) if val > 0.05 else 0
+            if fw:
+                p.fillRect(10, y + 15, fw, 4, QColor(col))
+            y += 24
+
+        p.setPen(QColor(self.tip_color))
+        p.setFont(QFont("Monospace", 8))
+        p.drawText(10, H - 6, self.tip)
+
+
+class Signals(QObject):
+    status = pyqtSignal(str)
+    refresh = pyqtSignal()
+
+
+class NitroPowerWindow(QMainWindow):
+    def __init__(self, start_hidden: bool = False):
+        super().__init__()
+        self.hw = LinuxHw()
+        self.sig = Signals()
+        self.sig.status.connect(lambda m: self.lbl_status.setText(m))
+        self.sig.refresh.connect(self.refresh_tick)
+
+        self.detect_paused = is_detect_paused()
+        self.last_ac: Optional[bool] = None
+        self.pre_ac_mode = "eco_agil"
+        self.ac_auto_monstro = False
+        self.real_exit = False
+        self.mode_btns = {}
+
+        self.setWindowTitle("Nitro Power Linux  —  Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)")
+        self.resize(1120, 760)
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{ background: {BG_CHASSIS}; color: {TXT_PRIMARY}; font-family: 'Ubuntu', 'Segoe UI', sans-serif; }}
+            QFrame#card {{ background: {BG_PLATE}; border: 1px solid {BORDER_LINE}; border-radius: 6px; }}
+            QFrame#recess {{ background: {BG_RECESS}; border: 1px solid {BORDER_LINE}; border-radius: 6px; }}
+            QPushButton {{ background: {BG_PLATE}; color: {TXT_PRIMARY}; border: 1px solid {BORDER_LINE}; border-radius: 5px; padding: 6px 10px; font-weight: 600; }}
+            QPushButton:hover {{ border-color: {ACCENT_ORANGE}; }}
+            QPushButton[active="true"] {{ background: {ACCENT_ORANGE_DIM}; border: 1px solid {ACCENT_ORANGE}; border-top: 3px solid {ACCENT_ORANGE}; color: {TXT_PRIMARY}; }}
+            QSlider::groove:horizontal {{ height: 4px; background: #2A2A32; border-radius: 2px; }}
+            QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: {ACCENT_ORANGE}; }}
+        """)
+
+        self._build_ui()
+        self._setup_tray()
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh_tick)
+        self.timer.start(1000)
+
+        if start_hidden:
+            self.hide()
+        self._apply_boot_preset()
+        self.refresh_tick()
+
+    def _card(self) -> QFrame:
+        f = QFrame()
+        f.setObjectName("card")
+        return f
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body_w = QWidget()
+        body = QVBoxLayout(body_w)
+        body.setContentsMargins(16, 14, 16, 14)
+        body.setSpacing(12)
+        scroll.setWidget(body_w)
+        outer.addWidget(scroll)
+
+        # 1. Banner de modo + botao DETECCAO
+        banner = self._card()
+        bh = QHBoxLayout(banner)
+        bh.setContentsMargins(14, 10, 14, 10)
+        lbl_t = QLabel("MODO ATUAL:")
+        lbl_t.setStyleSheet(f"color: {TXT_MUTED}; font-family: Monospace; font-size: 13px;")
+        self.lbl_mode = QLabel("DETECTANDO...")
+        self.lbl_mode.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-size: 16px; font-weight: bold;")
+        bh.addWidget(lbl_t); bh.addWidget(self.lbl_mode); bh.addStretch()
+
+        self.btn_detect = QPushButton()
+        self.btn_detect.clicked.connect(self.toggle_detect)
+        self._update_detect_visual()
+        self.lbl_ctrl = QLabel("[ AUTO ]")
+        self.lbl_ctrl.setStyleSheet(f"color: {SIG_GREEN}; font-family: Monospace; font-weight: bold;")
+        bh.addWidget(self.btn_detect); bh.addSpacing(10); bh.addWidget(self.lbl_ctrl)
+        body.addWidget(banner)
+
+        # 2. 5 Medidores Hardware
+        meters_row = QHBoxLayout()
+        meters_row.setSpacing(8)
+        self.m_watts, self.m_watts_sub = self._add_meter(meters_row, "CONSUMO BATERIA")
+        self.m_apu, self.m_apu_sub = self._add_meter(meters_row, "APU RYZEN (SMU)")
+        self.m_bat, self.m_bat_sub = self._add_meter(meters_row, "AUTONOMIA")
+        self.m_gtx, self.m_gtx_sub = self._add_meter(meters_row, "NVIDIA GTX 1650")
+        self.m_cpu, self.m_cpu_sub = self._add_meter(meters_row, "CPU / DISPLAY")
+        body.addLayout(meters_row)
+
+        # 3. Graficos (60% Osciloscopio | 40% Composicao)
+        charts = QHBoxLayout()
+        charts.setSpacing(10)
+
+        g_card = QFrame(); g_card.setObjectName("recess")
+        gv = QVBoxLayout(g_card); gv.setContentsMargins(12, 10, 12, 10)
+        self.lbl_gstats = QLabel("● Bat (W)   ● APU (W)   ● CPU (%)   -- 15W")
+        self.lbl_gstats.setStyleSheet(f"font-family: Monospace; font-size: 11px; color: {TXT_MUTED};")
+        self.scope = OscilloscopeWidget()
+        gv.addWidget(self.lbl_gstats); gv.addWidget(self.scope)
+        charts.addWidget(g_card, 60)
+
+        b_card = QFrame(); b_card.setObjectName("recess")
+        bv = QVBoxLayout(b_card); bv.setContentsMargins(12, 10, 12, 10)
+        self.lbl_btotal = QLabel("COMPOSICAO DO CONSUMO")
+        self.lbl_btotal.setStyleSheet(f"font-family: Monospace; font-size: 11px; font-weight: bold; color: {ACCENT_ORANGE};")
+        self.breakdown = BreakdownWidget()
+        bv.addWidget(self.lbl_btotal); bv.addWidget(self.breakdown)
+        charts.addWidget(b_card, 40)
+        body.addLayout(charts)
+
+        # 4. 6 Modos Instantaneos
+        modes_row = QHBoxLayout(); modes_row.setSpacing(8)
+        b_auto = QPushButton("AUTO\nTomada / Bat")
+        b_auto.clicked.connect(lambda: self.trigger_mode("auto", "AUTO"))
+        self.mode_btns["auto"] = b_auto
+        modes_row.addWidget(b_auto)
+        for p in PRESETS:
+            btn = QPushButton(f"{p.title}\n{p.sub}")
+            btn.clicked.connect(lambda _, pr=p: self.trigger_mode(pr.key, pr.title))
+            self.mode_btns[p.key] = btn
+            modes_row.addWidget(btn)
+        body.addLayout(modes_row)
+
+        # 5. Controles Finos (Tela/CPU + SMU/Plataforma/Fans)
+        ctrl_grid = QHBoxLayout(); ctrl_grid.setSpacing(10)
+
+        left = self._card()
+        lv = QVBoxLayout(left); lv.setContentsMargins(14, 12, 14, 12); lv.setSpacing(8)
+        l_hdr = QLabel("TELA · NUCLEOS · BOOST · EPP · ASPM")
+        l_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
+        lv.addWidget(l_hdr)
+
+        hz_row = QHBoxLayout()
+        for hz in (60, 144):
+            b = QPushButton(f"{hz} Hz")
+            b.clicked.connect(lambda _, h=hz: self.run_bg(f"Tela -> {h} Hz", lambda: self.hw.set_hz(h)))
+            hz_row.addWidget(b)
+        lv.addLayout(hz_row)
+
+        self.lbl_br = QLabel("Brilho: 50%")
+        self.sl_br = QSlider(Qt.Orientation.Horizontal); self.sl_br.setRange(5, 100); self.sl_br.setValue(50)
+        self.sl_br.valueChanged.connect(lambda v: self.lbl_br.setText(f"Brilho: {v}%"))
+        self.sl_br.sliderReleased.connect(lambda: self.run_bg(f"Brilho -> {self.sl_br.value()}%", lambda: run_helper("set-brightness", self.sl_br.value())))
+        lv.addWidget(self.lbl_br); lv.addWidget(self.sl_br)
+
+        c_row = QHBoxLayout()
+        for c in (2, 3, 4, 5, 6):
+            b = QPushButton(f"{c}c")
+            b.clicked.connect(lambda _, nc=c: self.run_bg(f"{nc} nucleos", lambda: (save_mode("custom"), run_helper("set-cores", nc))))
+            c_row.addWidget(b)
+        lv.addLayout(c_row)
+
+        b_row = QHBoxLayout()
+        for lbl, val in (("BOOST OFF", 0), ("BOOST ON", 1)):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, bv=val, bl=lbl: self.run_bg(bl, lambda: (save_mode("custom"), run_helper("set-boost", bv))))
+            b_row.addWidget(b)
+        lv.addLayout(b_row)
+
+        epp_row = QHBoxLayout()
+        for lbl, ev in (("EPP ECO", "power"), ("BAL", "balance_power"), ("PERF", "performance")):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, e=ev, l=lbl: self.run_bg(l, lambda: (save_mode("custom"), run_helper("set-epp", e))))
+            epp_row.addWidget(b)
+        lv.addLayout(epp_row)
+
+        aspm_row = QHBoxLayout()
+        for lbl, av in (("ASPM OFF", "performance"), ("MED", "powersave"), ("MAX ECO", "powersupersave")):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, a=av, l=lbl: self.run_bg(l, lambda: run_helper("set-aspm", a)))
+            aspm_row.addWidget(b)
+        lv.addLayout(aspm_row)
+        ctrl_grid.addWidget(left, 50)
+
+        right = self._card()
+        rv = QVBoxLayout(right); rv.setContentsMargins(14, 12, 14, 12); rv.setSpacing(8)
+        r_hdr = QLabel("SMU RYZENADJ · PLATAFORMA · VENTOINHAS ACER")
+        r_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
+        rv.addWidget(r_hdr)
+
+        self.lbl_stapm = QLabel("STAPM Limit: 9 W")
+        self.sl_stapm = QSlider(Qt.Orientation.Horizontal); self.sl_stapm.setRange(6, 62); self.sl_stapm.setValue(9)
+        self.sl_stapm.valueChanged.connect(lambda v: self.lbl_stapm.setText(f"STAPM Limit: {v} W"))
+        self.lbl_tctl = QLabel("Tctl Max: 72 C")
+        self.sl_tctl = QSlider(Qt.Orientation.Horizontal); self.sl_tctl.setRange(60, 95); self.sl_tctl.setValue(72)
+        self.sl_tctl.valueChanged.connect(lambda v: self.lbl_tctl.setText(f"Tctl Max: {v} C"))
+        btn_smu = QPushButton("APLICAR SMU EM TEMPO REAL")
+        btn_smu.setStyleSheet(f"background: {ACCENT_ORANGE}; color: #111113; font-weight: bold; padding: 8px;")
+        btn_smu.clicked.connect(lambda: self.run_bg(
+            f"SMU {self.sl_stapm.value()}W @ {self.sl_tctl.value()}C",
+            lambda: (save_mode("custom"), run_helper("apply-smu", self.sl_stapm.value(), min(68, self.sl_stapm.value() + 6), self.sl_tctl.value(), 0, 0, 1 if self.sl_stapm.value() <= 10 else 0))
+        ))
+        rv.addWidget(self.lbl_stapm); rv.addWidget(self.sl_stapm)
+        rv.addWidget(self.lbl_tctl); rv.addWidget(self.sl_tctl)
+        rv.addWidget(btn_smu)
+
+        plat_row = QHBoxLayout()
+        b_peco = QPushButton("PLATAFORMA ECO (NVMe+WiFi+USB)")
+        b_peco.clicked.connect(lambda: self.run_bg("Plataforma ECO", lambda: run_helper("set-platform", 1, 1, 1)))
+        b_pfull = QPushButton("PLATAFORMA FULL (ZERO ECO)")
+        b_pfull.clicked.connect(lambda: self.run_bg("Plataforma FULL", lambda: run_helper("set-platform", 0, 0, 0)))
+        plat_row.addWidget(b_peco); plat_row.addWidget(b_pfull)
+        rv.addLayout(plat_row)
+
+        self.lbl_rpm = QLabel("VENTOINHAS NITRO 5: CPU -- RPM · GPU -- RPM")
+        self.lbl_rpm.setStyleSheet(f"color: {SIG_CYAN}; font-family: Monospace; font-size: 11px;")
+        rv.addWidget(self.lbl_rpm)
+        fan_row = QHBoxLayout()
+        for fm, lbl in (("AUTO", "FAN AUTO"), ("MAX", "FAN MAX"), ("CUSTOM", "FAN 60%")):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, m=fm, l=lbl: self.run_bg(l, lambda: (setattr(self.hw, "fan_mode", m), run_helper("set-fans", m, 60))))
+            fan_row.addWidget(b)
+        rv.addLayout(fan_row)
+        ctrl_grid.addWidget(right, 50)
+        body.addLayout(ctrl_grid)
+
+        # Rodape
+        self.lbl_status = QLabel("Pronto · Telemetria nativa Linux sysfs (0% wakeup GTX 1650)")
+        self.lbl_status.setStyleSheet(f"background: {BG_RECESS}; border-top: 1px solid {BORDER_LINE}; padding: 6px 14px; font-family: Monospace; font-size: 11px; color: {TXT_MUTED};")
+        outer.addWidget(self.lbl_status)
+
+    def _add_meter(self, row: QHBoxLayout, title: str) -> Tuple[QLabel, QLabel]:
+        c = self._card()
+        v = QVBoxLayout(c); v.setContentsMargins(12, 10, 12, 10); v.setSpacing(2)
+        t = QLabel(title); t.setStyleSheet(f"color: {TXT_MUTED}; font-size: 10px; font-weight: bold;")
+        val = QLabel("--"); val.setStyleSheet("font-family: Monospace; font-size: 20px; font-weight: bold;")
+        sub = QLabel("--"); sub.setStyleSheet(f"color: {TXT_MUTED}; font-size: 11px;")
+        v.addWidget(t); v.addWidget(val); v.addWidget(sub)
+        row.addWidget(c)
+        return val, sub
+
+    def _setup_tray(self):
+        self.tray = QSystemTrayIcon(self)
+        self.tray.setIcon(self._make_tray_icon("NP", SIG_GREEN, False))
+        menu = QMenu()
+        a_open = QAction("Abrir Nitro Power", self); a_open.triggered.connect(self.show_window); menu.addAction(a_open)
+        menu.addSeparator()
+        a_auto = QAction("AUTO (Tomada / Bateria)", self); a_auto.triggered.connect(lambda: self.trigger_mode("auto", "AUTO")); menu.addAction(a_auto)
+        for p in PRESETS:
+            act = QAction(f"{p.title} ({p.sub})", self)
+            act.triggered.connect(lambda _, pr=p: self.trigger_mode(pr.key, pr.title))
+            menu.addAction(act)
+        menu.addSeparator()
+        self.tray_detect_act = QAction("", self)
+        self.tray_detect_act.triggered.connect(self.toggle_detect)
+        menu.addAction(self.tray_detect_act)
+        self._update_detect_visual()
+        a_quit = QAction("Sair", self); a_quit.triggered.connect(self._quit_app); menu.addAction(a_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda r: self.toggle_window() if r == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.tray.show()
+
+    def _make_tray_icon(self, text: str, border_hex: str, gtx_awake: bool) -> QIcon:
+        pm = QPixmap(32, 32)
+        pm.fill(QColor("#121216"))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(border_hex), 2.5))
+        p.drawRect(1, 1, 29, 29)
+        if gtx_awake:
+            p.setBrush(QColor(ACCENT_ORANGE)); p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(23, 3, 6, 6)
+        p.setPen(QColor("#FFFFFF"))
+        p.setFont(QFont("Monospace", 11 if len(text) <= 2 else 9, QFont.Weight.Bold))
+        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, text)
+        p.end()
+        return QIcon(pm)
+
+    def show_window(self):
+        self.showNormal(); self.activateWindow(); self.refresh_tick()
+
+    def toggle_window(self):
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.show_window()
+
+    def closeEvent(self, event):
+        if not self.real_exit:
+            event.ignore(); self.hide()
+
+    def _quit_app(self):
+        self.real_exit = True; self.tray.hide(); QApplication.quit()
+
+    def toggle_detect(self):
+        self.detect_paused = not self.detect_paused
+        set_detect_paused(self.detect_paused)
+        self._update_detect_visual()
+        self.lbl_status.setText("ROTINA DE DETECCAO PAUSADA para testes" if self.detect_paused else "Rotina de deteccao REATIVADA (tomada -> MONSTRO)")
+
+    def _update_detect_visual(self):
+        if hasattr(self, "btn_detect"):
+            if self.detect_paused:
+                self.btn_detect.setText("DETECCAO: PAUSADA")
+                self.btn_detect.setStyleSheet(f"background: #3B1418; color: {SIG_RED}; border: 1px solid {SIG_RED}; font-family: Monospace;")
+            else:
+                self.btn_detect.setText("DETECCAO: ON")
+                self.btn_detect.setStyleSheet(f"background: {BG_RECESS}; color: {SIG_GREEN}; border: 1px solid {SIG_GREEN}; font-family: Monospace;")
+        if hasattr(self, "tray_detect_act"):
+            self.tray_detect_act.setText("Deteccao: PAUSADA (ativar)" if self.detect_paused else "Deteccao: ON (pausar)")
+
+    def _apply_boot_preset(self):
+        if self.detect_paused:
+            return
+        def _w():
+            bat = self.hw.read_battery()
+            cur = get_saved_mode()
+            if bat["ac"]:
+                self.hw.apply_preset(PRESETS[4], lock_manual=True)
+            elif cur != "auto" and cur != "custom":
+                if cur in ("monstro", "desempenho"):
+                    cur = "eco_agil"
+                found = next((x for x in PRESETS if x.key == cur), PRESETS[1])
+                self.hw.apply_preset(found, lock_manual=True)
+            self.sig.refresh.emit()
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _check_ac_transition(self, ac_online: bool):
+        if self.last_ac is None:
+            self.last_ac = ac_online
+            return
+        if self.last_ac == ac_online:
+            return
+        self.last_ac = ac_online
+        if self.detect_paused:
+            return
+        if ac_online:
+            cur = get_saved_mode()
+            if cur in ("", "monstro", "desempenho"):
+                cur = "eco_agil"
+            self.pre_ac_mode = cur
+            self.ac_auto_monstro = True
+            self.trigger_mode("monstro", "MONSTRO (AC AUTO)", from_ac=True)
+        else:
+            cur = get_saved_mode()
+            if self.ac_auto_monstro or cur in ("monstro", "desempenho"):
+                self.ac_auto_monstro = False
+                back = self.pre_ac_mode or "eco_agil"
+                if back == "auto":
+                    self.trigger_mode("auto", "AUTO (BATERIA)", from_ac=True)
+                else:
+                    found = next((x for x in PRESETS if x.key == back), PRESETS[1])
+                    self.trigger_mode(found.key, f"{found.title} (BATERIA)", from_ac=True)
+
+    def run_bg(self, label: str, fn):
+        self.lbl_status.setText(f"Aplicando: {label}...")
+        def _w():
+            t0 = time.monotonic()
+            fn()
+            ms = int((time.monotonic() - t0) * 1000)
+            self.sig.status.emit(f"{label} aplicado ({ms} ms)")
+            self.sig.refresh.emit()
+        threading.Thread(target=_w, daemon=True).start()
+
+    def trigger_mode(self, key: str, label: str, from_ac: bool = False):
+        if not from_ac:
+            self.ac_auto_monstro = False
+        self.lbl_status.setText(f"Aplicando modo {label}...")
+        def _w():
+            t0 = time.monotonic()
+            if key == "auto":
+                self.hw.apply_auto()
+            else:
+                p = next((x for x in PRESETS if x.key == key), None)
+                if p:
+                    self.hw.apply_preset(p, lock_manual=True)
+            ms = int((time.monotonic() - t0) * 1000)
+            self.sig.status.emit(f"Modo {label} aplicado em {ms} ms!")
+            self.sig.refresh.emit()
+        threading.Thread(target=_w, daemon=True).start()
+
+    def refresh_tick(self):
+        bat = self.hw.read_battery()
+        self._check_ac_transition(bat["ac"])
+        gtx_str, gtx_awake = self.hw.read_gtx()
+
+        # Tray icon update
+        t_txt = "AC" if bat["ac"] else str(int(round(bat["watts"])))
+        t_col = SIG_BLUE if bat["ac"] else (SIG_GREEN if bat["watts"] <= 15.5 else SIG_AMBER if bat["watts"] <= 20.0 else SIG_RED)
+        self.tray.setIcon(self._make_tray_icon(t_txt, t_col, gtx_awake and not bat["ac"]))
+        self.tray.setToolTip(f"Nitro Power | {'AC' if bat['ac'] else f'-{bat[\"watts\"]:.1f}W (~{bat[\"hours\"]:.1f}h)'} | Bat {bat['pct']}% | GTX {gtx_str}")
+
+        if not self.isVisible() or self.isMinimized():
+            self.timer.setInterval(3000)
+            return
+        self.timer.setInterval(850)
+
+        cpu_pct, mhz, cores = self.hw.read_cpu()
+        temp_c, cpu_rpm, gpu_rpm = self.hw.read_temp_and_fans()
+        smu = self.hw.read_smu()
+        br = self.hw.read_brightness()
+        hz = self.hw.read_hz()
+        flags = self.hw.read_sys_flags()
+        cur_mode = get_saved_mode()
+
+        for k, b in self.mode_btns.items():
+            b.setProperty("active", "true" if k == cur_mode else "false")
+            b.style().unpolish(b); b.style().polish(b)
+
+        found = next((x for x in PRESETS if x.key == cur_mode), None)
+        self.lbl_mode.setText("AUTO" if cur_mode == "auto" else (found.title if found else "PERSONALIZADO"))
+        self.lbl_ctrl.setText("[ AUTO · TOMADA/BAT ]" if cur_mode == "auto" else "[ MANUAL · TRAVADO ]")
+        self.lbl_ctrl.setStyleSheet(f"color: {SIG_GREEN if cur_mode == 'auto' else ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
+
+        # Meters
+        if bat["ac"]:
+            self.m_watts.setText(f"+{bat['watts']:.1f} W" if bat["charging"] else "TOMADA")
+            self.m_watts.setStyleSheet(f"color: {SIG_BLUE}; font-family: Monospace; font-size: 20px; font-weight: bold;")
+            self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Carregando' if bat['charging'] else 'AC'}")
+        else:
+            self.m_watts.setText(f"-{bat['watts']:.2f} W")
+            self.m_watts.setStyleSheet(f"color: {t_col}; font-family: Monospace; font-size: 20px; font-weight: bold;")
+            self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Sweet spot OK' if bat['watts'] <= 15.5 else 'Acima 15W'}")
+
+        apu_w = smu["fast_value"] if smu.get("available") and smu["fast_value"] >= 0 else (smu["stapm_value"] if smu.get("available") else round(1.8 + cpu_pct * 0.08, 1))
+        self.m_apu.setText(f"{apu_w:.1f} W")
+        t_show = smu["tctl_value"] if smu.get("available") and smu["tctl_value"] > 0 else temp_c
+        lim_show = f"Teto {int(smu['stapm_limit'])}W" if smu.get("available") and smu["stapm_limit"] > 0 else "SMU"
+        self.m_apu_sub.setText(f"{t_show:.1f} C · {lim_show}")
+
+        self.m_bat.setText(f"{bat['pct']}%" if bat["ac"] else f"~{bat['hours']:.1f} h")
+        self.m_bat_sub.setText(f"{bat['pct']}% · {bat['rem_wh']:.1f}/{bat['full_wh']:.1f}Wh")
+
+        self.m_gtx.setText(gtx_str)
+        self.m_gtx.setStyleSheet(f"color: {ACCENT_ORANGE if gtx_awake else SIG_GREEN}; font-family: Monospace; font-size: 20px; font-weight: bold;")
+        self.m_gtx_sub.setText(f"ASPM: {flags['aspm']} · {'Boost ON' if flags['boost'] else 'Boost OFF'}")
+
+        self.m_cpu.setText(f"{int(round(cpu_pct))}% · {hz}Hz")
+        self.m_cpu_sub.setText(f"{mhz} MHz · {cores}/6 nucleos")
+
+        if cpu_rpm >= 0:
+            self.lbl_rpm.setText(f"VENTOINHAS NITRO 5: CPU {cpu_rpm} RPM · GPU {max(0, gpu_rpm)} RPM")
+
+        # Oscilloscope + Breakdown
+        self.scope.push(0.0 if bat["ac"] else bat["watts"], apu_w, cpu_pct, time.strftime("%H:%M:%S"))
+        screen_w = round(0.6 + (br / 100.0) * 3.2 + (2.5 if hz > 90 else 0.3), 1)
+        gtx_w = 5.0 if gtx_awake else 0.0
+        io_w = 1.4 if flags["nvme_eco"] else 2.5
+        total_w = bat["watts"] if (not bat["ac"] and bat["watts"] > 1.0) else (apu_w + screen_w + gtx_w + io_w + 2.0)
+        board_w = max(0.8, round(total_w - apu_w - screen_w - gtx_w - io_w, 1))
+        items = [
+            (f"APU Ryzen ({cores}/6c)", apu_w, SIG_GOLD),
+            (f"Tela ({br}% · {hz}Hz)", screen_w, SIG_CYAN),
+            ("2xNVMe+WiFi", io_w, SIG_VIOLET),
+            ("Placa/32GB/Fans", board_w, "#94A3B8"),
+            (f"GTX 1650 ({'D0' if gtx_awake else 'D3'})", gtx_w, SIG_RED),
+        ]
+        tip = "Na tomada (AC): potencia liberada!" if bat["ac"] else (
+            "! GTX 1650 acordada (+5W)" if gtx_awake else (
+                "! Tela 144Hz (+2.5W) -> baixe p/ 60Hz" if hz > 90 else "Sweet spot otimizado!"
+            )
+        )
+        self.lbl_btotal.setText(f"COMPOSICAO DO CONSUMO   ·   TOTAL {total_w:.1f}W")
+        self.breakdown.update_data(items, total_w, tip, SIG_BLUE if bat["ac"] else SIG_GREEN)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    hidden = "--tray" in sys.argv
+    win = NitroPowerWindow(start_hidden=hidden)
+    if not hidden:
+        win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
