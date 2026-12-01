@@ -28,6 +28,11 @@ if ($Install) {
     return
 }
 
+# One instance only: older copies (including pre-update versions) are stopped.
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*clip-sync.ps1*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.IO.Compression, System.IO.Compression.FileSystem
 Add-Type -Namespace ClipSync -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();'
 
@@ -229,6 +234,7 @@ while ($true) {
         $client = New-Object Net.Sockets.TcpClient
         $client.Connect($ServerIP, $Port)
         $client.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::KeepAlive, $true)
+        $client.ReceiveTimeout = 30000  # a stalled transfer must not freeze the loop forever
         $stream = $client.GetStream()
         Send-Frame $stream @{ type = 'hello'; token = $Token; host = $env:COMPUTERNAME; version = $Version }
         $script:netStream = $stream

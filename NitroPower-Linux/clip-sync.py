@@ -316,11 +316,20 @@ class ClipSync:
             if hello.get("type") != "hello" or not secrets.compare_digest(str(hello.get("token", "")), self.token):
                 log(f"rejected {addr[0]} (bad token)")
                 return
+            if not hello.get("version"):
+                # pre-update script (e.g. a copy left running as Administrator): it can't be updated
+                # or stopped from here, so never let it take over the PC connection
+                log(f"rejected {addr[0]}: Windows script without version (old copy still running)")
+                return
             conn.settimeout(None)
             with self.conn_lock:
                 old, self.conn = self.conn, conn
             if old is not None:
-                old.close()
+                # shutdown (not close) so the old handler's blocked recv wakes up and the PC sees FIN
+                try:
+                    old.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             log(f"PC connected: {addr[0]} ({hello.get('host', '?')}, script {hello.get('version', 'antigo')})")
             try:
                 version, code = render_windows_script(self.token, conn.getsockname()[0])
