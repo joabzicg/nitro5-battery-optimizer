@@ -13,7 +13,8 @@ How it works (100% kernel DRM/KMS, ZERO PipeWire loops, ZERO portal popups, ZERO
   - Loads it via `/sys/module/drm/parameters/edid_firmware`, forces `/sys/class/drm/card2-HDMI-A-1/status = on`,
     probes `card2` via `libdrm` (`drmModeGetConnector`, ~5ms), and triggers udev hotplug (~0.17s total!).
   - Calls Mutter `ApplyMonitorsConfig` -> ONLY `HDMI-1` at `W x H @ FPS` (`eDP-1` DPMS Off = 100% PITCH BLACK!).
-  - Locks keyboard layout to ABNT2 (`br`).
+  - Switches the keyboard layout to the host's (auto-detected ABNT2 / US-Intl, see HostKeyboardDetector);
+    the laptop's own ABNT2 layout comes back on local wake and on disconnect.
   - Sunshine captures HDMI-1 with `capture = kms` + `encoder = nvenc` (GTX 1650, card2): no portal, no Share dialog.
 - Laptop Physical Touchpad touched (`WAKE_LOCAL`):
   - Calls `ApplyMonitorsConfig` -> MIRRORED `['eDP-1', 'HDMI-1']` at `1920x1080@144Hz`.
@@ -101,27 +102,25 @@ def probe_drm_card(card: str = HDMI_CARD):
         os.close(fd)
 
 
+# GTX 1650 HDMI 2.0 TMDS limit: nvidia-modeset drops any mode above 600 MHz
+# (2560x1440: 150 Hz accepted at 586 MHz, 155 Hz rejected at 606 MHz).
+MAX_PCLK_KHZ = 595000
+
+
 def make_dtd(w: int, h: int, fps: int) -> bytes:
-    """Computes a clean CVT-RB v2 18-byte EDID Detailed Timing Descriptor (clamped <= 590 MHz HDMI 2.0)."""
+    """Computes an 18-byte EDID Detailed Timing Descriptor at the highest refresh <= fps that fits HDMI 2.0."""
     w = max(800, min(4096, int(w)))
     h = max(600, min(2160, int(h)))
     fps = max(30, min(240, int(fps)))
     hb, hso, hsw = 80, 8, 32
-    while True:
-        v_period_est = (1_000_000.0 / fps - 460.0) / h
-        vb = max(int(math.ceil(460.0 / v_period_est)) + 1, 20)
-        vb = min(vb, 127)
-        pclk_khz = int(round((w + hb) * (h + vb) * fps / 1000.0))
-        if pclk_khz <= 500000 or fps <= 60:
-            break
-        if fps > 120:
-            fps = 120
-        elif fps > 100:
-            fps = 100
-        elif fps > 75:
-            fps = 75
-        else:
-            fps = 60
+    # CVT-RB v2 vertical blanking (460 us); if that blows the pixel clock budget, shrink
+    # vblank to 40 lines (a virtual sink has no real timing needs) and lower the refresh.
+    v_period_est = (1_000_000.0 / fps - 460.0) / h
+    vb = min(max(int(math.ceil(460.0 / v_period_est)) + 1, 20), 127)
+    if (w + hb) * (h + vb) * fps / 1000.0 > MAX_PCLK_KHZ:
+        vb = 40
+        fps = min(fps, int(MAX_PCLK_KHZ * 1000 // ((w + hb) * (h + vb))))
+    pclk_khz = int(round((w + hb) * (h + vb) * fps / 1000.0))
 
     vso, vsw = 3, 5
     pclk_10khz = min(65535, pclk_khz // 10)
@@ -201,6 +200,144 @@ def sudo_write_bytes(path: str, data: bytes):
     subprocess.run(["sudo", "-n", "tee", path], input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
 
 
+LAPTOP_LAYOUT = "br"
+HOST_LAYOUT_FILE = os.path.expanduser("~/.config/sunshine/host-keyboard")
+HOST_KBD_NAME = "libvirtualhid Keyboard"
+
+# Linux evdev key codes
+K_LSHIFT, K_RSHIFT = 42, 54
+K_GRAVE, K_APOSTROPHE, K_SEMICOLON, K_LEFTBRACE, K_RIGHTBRACE = 41, 40, 39, 26, 27
+K_102ND, K_RO = 86, 89
+K_A, K_E, K_I, K_O, K_U, K_C = 30, 18, 23, 24, 22, 46
+VOWELS = {K_A, K_E, K_I, K_O, K_U}
+
+
+class HostKeyboardDetector(threading.Thread):
+    """Guesses the Moonlight host's keyboard layout (ABNT2 `br` vs US-International `us+intl`).
+
+    Moonlight sends keys by physical position, so the Ubuntu layout must match the host's.
+    Only key-pair counters live in memory (nothing typed is stored or logged):
+      - ABNT2: `´`+vowel (LEFTBRACE), `ç`+vowel / `ç`+`~` (SEMICOLON), the ISO/ABNT-only keys (102ND / RO)
+      - US-Intl: `'`+c (ç), `'`+e/i/u (é í ú), `~`+a/o (Shift+GRAVE -> ã õ)
+    """
+
+    MARGIN = 4
+
+    def __init__(self, on_detect):
+        super().__init__(daemon=True)
+        self.on_detect = on_detect
+        self.enabled = False
+        self.layout = self.load()
+        self.score = {"br": 0, "us+intl": 0}
+        self.prev = None  # (code, shifted, ts)
+        self.pending_acute = False  # `[`+vowel waits one key: `a[i]` in code is not an accent
+        self.shift = False
+        self.fds = {}  # path -> fd
+
+    @staticmethod
+    def load() -> str:
+        try:
+            v = open(HOST_LAYOUT_FILE, encoding="utf-8").read().strip()
+            if v in ("br", "us+intl"):
+                return v
+        except OSError:
+            pass
+        return LAPTOP_LAYOUT
+
+    def _rescan(self):
+        found = set()
+        for ev in os.listdir("/dev/input"):
+            if not ev.startswith("event"):
+                continue
+            try:
+                name = open(f"/sys/class/input/{ev}/device/name", encoding="utf-8").read().strip()
+            except OSError:
+                continue
+            if name == HOST_KBD_NAME:
+                found.add(f"/dev/input/{ev}")
+        for path in list(self.fds):
+            if path not in found:
+                os.close(self.fds.pop(path))
+        for path in found - set(self.fds):
+            try:
+                self.fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                log(f"host keyboard open({path}) err: {e}")
+
+    def _vote(self, layout: str, weight: int, why: str):
+        self.score[layout] += weight
+        other = "us+intl" if layout == "br" else "br"
+        if layout != self.layout and self.score[layout] >= self.score[other] + self.MARGIN:
+            log(f"HOST KEYBOARD detected: {layout} (last hint: {why}, score {self.score})")
+            self.layout = layout
+            self.score = {"br": 0, "us+intl": 0}
+            try:
+                with open(HOST_LAYOUT_FILE, "w", encoding="utf-8") as f:
+                    f.write(layout + "\n")
+            except OSError:
+                pass
+            self.on_detect(layout)
+
+    def _key(self, code: int, value: int):
+        if code in (K_LSHIFT, K_RSHIFT):
+            self.shift = value != 0
+            return
+        if value != 1:
+            return
+        now = time.monotonic()
+        if self.pending_acute:
+            self.pending_acute = False
+            if code != K_RIGHTBRACE:
+                self._vote("br", 1, "acute+vowel")
+        if code in (K_102ND, K_RO):
+            self._vote("br", 2, "ISO/ABNT key")
+        prev = self.prev if self.prev and now - self.prev[2] < 1.5 else None
+        self.prev = (code, self.shift, now)
+        if not prev:
+            return
+        p_code, p_shift, _ = prev
+        if p_code == K_LEFTBRACE and not p_shift and code in VOWELS:
+            self.pending_acute = True
+        elif p_code == K_SEMICOLON and not p_shift and code in (K_A, K_O, K_E, K_APOSTROPHE):
+            self._vote("br", 1, "cedilla+vowel")
+        elif p_code == K_APOSTROPHE and not p_shift and code == K_C:
+            self._vote("us+intl", 2, "quote+c")
+        elif p_code == K_APOSTROPHE and not p_shift and code in (K_E, K_I, K_U):
+            self._vote("us+intl", 1, "quote+vowel")
+        elif p_code == K_GRAVE and p_shift and code in (K_A, K_O):
+            self._vote("us+intl", 1, "tilde+vowel")
+
+    def run(self):
+        import select
+        last_scan = 0.0
+        while True:
+            if time.monotonic() - last_scan > 2.0:
+                self._rescan()
+                last_scan = time.monotonic()
+            if not self.fds:
+                time.sleep(0.5)
+                continue
+            try:
+                ready, _, _ = select.select(list(self.fds.values()), [], [], 1.0)
+            except (OSError, ValueError):
+                last_scan = 0.0
+                continue
+            for fd in ready:
+                try:
+                    data = os.read(fd, 24 * 64)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    last_scan = 0.0
+                    continue
+                if not self.enabled:
+                    continue
+                for off in range(0, len(data) - 23, 24):
+                    _, _, etype, code, value = struct.unpack_from("qqHHi", data, off)
+                    if etype == 1:  # EV_KEY
+                        self._key(code, value)
+
+
 class SmartDisplayDaemon:
     def __init__(self):
         self.lock = threading.RLock()
@@ -213,6 +350,9 @@ class SmartDisplayDaemon:
         self.last_switch_ts = 0.0
         self._bus = None
         self._dc = None
+        self.cur_layout = None
+        self.kbd = HostKeyboardDetector(self._on_host_layout)
+        self.kbd.start()
 
     def _get_dc(self):
         if self._bus is None:
@@ -241,14 +381,23 @@ class SmartDisplayDaemon:
             return min(exact, key=lambda m: abs(float(m[3]) - float(target_fps)))[0]
         return modes[0][0] if modes else None
 
-    def _ensure_abnt2(self):
+    def _set_layout(self, layout: str):
+        if layout == self.cur_layout:
+            return
         try:
             subprocess.run(
-                ["gsettings", "set", "org.gnome.desktop.input-sources", "sources", "[('xkb', 'br')]"],
+                ["gsettings", "set", "org.gnome.desktop.input-sources", "sources", f"[('xkb', '{layout}')]"],
                 capture_output=True, timeout=2,
             )
+            self.cur_layout = layout
+            log(f"Keyboard layout -> {layout}")
         except Exception:
             pass
+
+    def _on_host_layout(self, layout: str):
+        with self.lock:
+            if self.sunshine_active and self.mode == "remote":
+                self._set_layout(layout)
 
     def _plug_virtual_hdmi(self, w: int, h: int, fps: int) -> str | None:
         """Generates exact EDID, hotplugs card2-HDMI-A-1, waits for Mutter to expose HDMI-1 (~0.2s)."""
@@ -377,7 +526,8 @@ class SmartDisplayDaemon:
         with self.lock:
             self.req_w, self.req_h, self.req_fps = w, h, fps
             self.sunshine_active = True
-            self._ensure_abnt2()
+            self.kbd.enabled = True
+            self._set_layout(self.kbd.layout)
             log(f"START Moonlight session: exact host resolution {w}x{h}@{fps}")
             hdmi = self._plug_virtual_hdmi(w, h, fps)
             if not hdmi:
@@ -407,6 +557,7 @@ class SmartDisplayDaemon:
             self.mode = "local"
             self.last_switch_ts = now
             self._apply_mirror_1080p()
+            self._set_layout(LAPTOP_LAYOUT)
             return "WOKE_LOCAL"
 
     def handle_focus_remote(self):
@@ -422,13 +573,16 @@ class SmartDisplayDaemon:
             self.mode = "remote"
             self.last_switch_ts = now
             self._apply_only_hdmi(self.req_w, self.req_h, self.req_fps)
+            self._set_layout(self.kbd.layout)
             return "BACK_TO_REMOTE"
 
     def handle_stop(self):
         with self.lock:
             log("STOP Moonlight session -> restoring eDP-1 & unplugging software HDMI")
             self.sunshine_active = False
+            self.kbd.enabled = False
             self.mode = "idle"
+            self._set_layout(LAPTOP_LAYOUT)
             self._apply_only_edp()
             self._unplug_virtual_hdmi()
             return "STOPPED"
@@ -468,7 +622,7 @@ class SmartDisplayDaemon:
                     resp = self.handle_stop()
                 elif parts[0] == "STATUS":
                     dpms = open(EDP_DPMS_PATH).read().strip() if os.path.exists(EDP_DPMS_PATH) else "?"
-                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms}"
+                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms} host_kbd={self.kbd.layout} kbd_score={self.kbd.score}"
                 else:
                     resp = f"UNKNOWN:{raw}"
                 try:
