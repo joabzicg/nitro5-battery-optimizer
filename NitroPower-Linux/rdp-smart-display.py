@@ -2,26 +2,31 @@
 """
 rdp-smart-display — Smart Virtual Display + Touchpad-Wake Privacy Daemon (GNOME Wayland)
 
-Behavior:
-- On Moonlight/Sunshine connect (`START W H FPS`):
-  - Creates a native GNOME Mutter virtual monitor (`Meta-0`) via
-    `org.gnome.Mutter.ScreenCast.RecordVirtual` + PipeWire at the EXACT
-    resolution & FPS requested by the remote PC (e.g. 2560x1440@120).
-  - Mutter automatically disables the physical laptop display (`eDP-1`) and
-    switches the entire desktop to `Meta-0`; backlight is also powered off.
-  - Note: on the very first run with `capture = portal` before Sunshine saves
-    `~/.config/sunshine/portal_token`, waits until the 1-time Share dialog is
-    accepted before blanking `eDP-1`, then immediately switches to `Meta-0`.
-- When you touch the laptop's physical TOUCHPAD (`WAKE_LOCAL`):
-  - Immediately destroys `Meta-0` so Mutter lights up `eDP-1` (1920x1080@144Hz)
-    and restores the laptop backlight so you can use the laptop screen directly.
-- When you click/move/type from the REMOTE PC (`FOCUS_REMOTE`):
-  - Immediately recreates `Meta-0` at the remote PC's EXACT resolution & FPS
-    and turns `eDP-1` + backlight OFF again!
-- On disconnect (`STOP`):
-  - Destroys `Meta-0`, restores `eDP-1` + backlight, and locks the laptop session.
-- Also monitors active GNOME RDP connections (TCP :3389 / :3390): darkens laptop
-  backlight while RDP is connected, wakes on touchpad touch, re-dims after 15s idle.
+1) Windows Native RDP (mstsc.exe -> port :3390 Desktop Sharing, screen-share-mode='extend'):
+   - gnome-remote-desktop automatically creates a Mutter virtual monitor (`Meta-*`)
+     at the EXACT resolution of the connecting host PC (e.g. 2560x1440, 3440x1440, 4K)
+     with exact ABNT2 keyboard layout.
+   - As soon as `:3390` connects and `Meta-*` appears:
+     -> Disables laptop display `eDP-1` via `ApplyMonitorsConfig` (ONLY `Meta-*` active!)
+        so all open windows jump to the host PC's exact resolution, and turns laptop
+        backlight OFF (`brightness=0`, `bl_power=4`).
+   - Touch the laptop's physical TOUCHPAD (`WAKE_LOCAL`):
+     -> Immediately enables `eDP-1` (1920x1080@144Hz, primary) alongside `Meta-*`
+        (crash-free: never omits active `Meta-*`!) and turns laptop backlight ON!
+   - Click, move mouse, or type on the HOST PC (remote RDP):
+     -> Detected within ~150ms via `org.gnome.Mutter.IdleMonitor.GetIdletime()` while no
+        physical laptop input (`WAKE_LOCAL`/`LOCAL_INPUT`) occurred.
+     -> Immediately disables `eDP-1` again (ONLY `Meta-*` at host PC's exact resolution!)
+        and turns laptop backlight OFF!
+   - On RDP disconnect:
+     -> gnome-remote-desktop removes `Meta-*`, Mutter restores `eDP-1`, and backlight turns ON!
+
+2) Sunshine + Moonlight (`START` / `STOP`):
+   - Keeps `eDP-1` enabled (for zero-copy 120 FPS KMS VAAPI) while turning laptop
+     backlight completely OFF (`brightness=0`, `bl_power=4`) and locking ABNT2 layout.
+   - Touching the laptop TOUCHPAD (`WAKE_LOCAL`) turns laptop backlight ON immediately.
+   - Clicking/moving/typing from Moonlight (`FOCUS_REMOTE`) turns laptop backlight OFF immediately.
+   - Disconnect (`STOP`) restores backlight and locks the session.
 """
 import glob
 import os
@@ -33,7 +38,6 @@ import time
 
 SOCK_PATH = f"/run/user/{os.getuid()}/rdp-smart-display.sock"
 LOG_FILE = "/tmp/rdp-smart-display.log"
-PORTAL_TOKEN = os.path.expanduser("~/.config/sunshine/portal_token")
 
 
 def log(msg: str):
@@ -74,10 +78,11 @@ def sudo_write(path: str, val: str):
     )
 
 
-def has_active_rdp_tcp() -> bool:
-    """Checks /proc/net/tcp and /proc/net/tcp6 for ESTABLISHED connections on local port 3389 or 3390."""
+def has_active_rdp_tcp() -> tuple[bool, bool]:
+    """Returns (desktop_sharing_3390_active, remote_login_3389_active)."""
     # 3389 = 0x0D3D, 3390 = 0x0D3E; state 01 = ESTABLISHED
-    ports = {":0D3D", ":0D3E"}
+    has_3390 = False
+    has_3389 = False
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -86,32 +91,167 @@ def has_active_rdp_tcp() -> bool:
                     cols = line.split()
                     if len(cols) >= 4 and cols[3] == "01":
                         local = cols[1]
-                        if any(local.endswith(p) for p in ports):
-                            return True
+                        if local.endswith(":0D3E"):
+                            has_3390 = True
+                        elif local.endswith(":0D3D"):
+                            has_3389 = True
         except OSError:
             pass
-    return False
+    return has_3390, has_3389
 
 
 class SmartDisplayDaemon:
     def __init__(self):
         self.lock = threading.RLock()
-        self.sunshine_active = False
-        self.mode = "idle"  # idle | remote | local
-        self.req_w = 2560
-        self.req_h = 1440
-        self.req_fps = 120
         self.saved_br = -1
-        self.last_touchpad_ts = 0.0
+        self.last_local_input_ts = 0.0
         self.last_switch_ts = 0.0
 
-        # Active Mutter RecordVirtual session + gstreamer consumer
-        self._sc_sess = None
-        self._gst = None
+        # Sunshine state
+        self.sunshine_active = False
+        self.sunshine_mode = "idle"  # idle | remote | local
 
-        # Native RDP (mstsc.exe :3389/:3390) backlight privacy state
-        self._rdp_dimmed = False
-        self._rdp_touchpad_until = 0.0
+        # Native RDP (:3390 / :3389) state
+        self.rdp_active = False
+        self.rdp_mode = "idle"  # idle | remote | local
+        self.rdp_has_meta = False
+
+        # Cached session D-Bus proxies (recreated lazily if GNOME Shell restarts)
+        self._bus = None
+        self._dc = None
+        self._idle = None
+
+    def _get_proxies(self):
+        from gi.repository import Gio
+        if self._bus is None:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        if self._dc is None:
+            self._dc = Gio.DBusProxy.new_sync(
+                self._bus, Gio.DBusProxyFlags.NONE, None,
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                None,
+            )
+        if self._idle is None:
+            self._idle = Gio.DBusProxy.new_sync(
+                self._bus, Gio.DBusProxyFlags.NONE, None,
+                "org.gnome.Mutter.IdleMonitor",
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                "org.gnome.Mutter.IdleMonitor",
+                None,
+            )
+        return self._dc, self._idle
+
+    def _reset_proxies(self):
+        self._dc = None
+        self._idle = None
+
+    def _get_idle_ms(self) -> int:
+        try:
+            from gi.repository import Gio
+            _, idle = self._get_proxies()
+            return int(idle.call_sync("GetIdletime", None, Gio.DBusCallFlags.NONE, 1000, None).unpack()[0])
+        except Exception:
+            self._reset_proxies()
+            return 999999
+
+    def _get_display_state(self):
+        try:
+            from gi.repository import Gio
+            dc, _ = self._get_proxies()
+            return dc.call_sync("GetCurrentState", None, Gio.DBusCallFlags.NONE, 2000, None).unpack()
+        except Exception as e:
+            self._reset_proxies()
+            log(f"DisplayConfig GetCurrentState err: {e}")
+            return None
+
+    def _find_monitors(self, state):
+        serial, monitors, logical, _props = state
+        edp_mode = None
+        edp_w = 1920
+        metas = []
+        for m in monitors:
+            conn = m[0][0]
+            modes = m[1]
+            if not modes:
+                continue
+            cur = [md for md in modes if md[6].get("is-current")]
+            pref = [md for md in modes if md[6].get("is-preferred")]
+            best = cur[0] if cur else (pref[0] if pref else modes[0])
+            if conn == "eDP-1":
+                # Prefer 1920x1080@144 or preferred mode
+                edp_mode = pref[0][0] if pref else best[0]
+                edp_w = pref[0][1] if pref else best[1]
+            elif conn.startswith("Meta-"):
+                metas.append((conn, best[0], best[1], best[2]))
+        active_conns = set()
+        for l in logical:
+            for c in l[5]:
+                active_conns.add(c[0])
+        return serial, edp_mode, edp_w, metas, active_conns
+
+    def _apply_only_meta(self) -> bool:
+        """Disables eDP-1 so ONLY the host PC's virtual monitor (Meta-*) is active."""
+        from gi.repository import Gio, GLib
+        state = self._get_display_state()
+        if not state:
+            return False
+        serial, _edp_mode, _edp_w, metas, active_conns = self._find_monitors(state)
+        if not metas:
+            return False
+        if "eDP-1" not in active_conns and all(m[0] in active_conns for m in metas):
+            return True
+        logical_cfg = []
+        x = 0
+        for idx, (conn, mode_id, w, _h) in enumerate(metas):
+            logical_cfg.append((x, 0, 1.0, 0, idx == 0, [(conn, mode_id, {})]))
+            x += int(w)
+        try:
+            dc, _ = self._get_proxies()
+            dc.call_sync(
+                "ApplyMonitorsConfig",
+                GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical_cfg, {})),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            log(f"Applied ONLY virtual monitor(s) {[f'{m[0]}({m[1]})' for m in metas]} — eDP-1 OFF")
+            return True
+        except Exception as e:
+            log(f"ApplyMonitorsConfig(only_meta) err: {e}")
+            return False
+
+    def _apply_edp_and_meta(self) -> bool:
+        """Turns eDP-1 ON as primary (1920x1080@144Hz) while keeping Meta-* alive (crash-free)."""
+        from gi.repository import Gio, GLib
+        state = self._get_display_state()
+        if not state:
+            return False
+        serial, edp_mode, edp_w, metas, active_conns = self._find_monitors(state)
+        if not edp_mode:
+            return False
+        if "eDP-1" in active_conns:
+            return True
+        logical_cfg = [(0, 0, 1.0, 0, True, [("eDP-1", edp_mode, {})])]
+        x = int(edp_w)
+        for conn, mode_id, w, _h in metas:
+            logical_cfg.append((x, 0, 1.0, 0, False, [(conn, mode_id, {})]))
+            x += int(w)
+        try:
+            dc, _ = self._get_proxies()
+            dc.call_sync(
+                "ApplyMonitorsConfig",
+                GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, logical_cfg, {})),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            log(f"Applied eDP-1({edp_mode}) PRIMARY + {[m[0] for m in metas]} — laptop screen ON")
+            return True
+        except Exception as e:
+            log(f"ApplyMonitorsConfig(edp+meta) err: {e}")
+            return False
 
     def _save_backlight(self):
         bd = get_backlight_dir()
@@ -150,228 +290,146 @@ class SmartDisplayDaemon:
         except Exception:
             pass
 
-    def _stop_virtual_monitor(self):
-        if self._gst is not None:
-            try:
-                self._gst.terminate()
-                self._gst.wait(timeout=2)
-            except Exception:
-                try:
-                    self._gst.kill()
-                except Exception:
-                    pass
-            self._gst = None
-        if self._sc_sess is not None:
-            try:
-                from gi.repository import Gio
-                self._sc_sess.call_sync("Stop", None, Gio.DBusCallFlags.NONE, 2000, None)
-            except Exception:
-                pass
-            self._sc_sess = None
-
-    def _start_virtual_monitor(self, w: int, h: int, fps: int) -> bool:
-        self._stop_virtual_monitor()
-        try:
-            from gi.repository import Gio, GLib
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            sc = Gio.DBusProxy.new_sync(
-                bus, Gio.DBusProxyFlags.NONE, None,
-                "org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast",
-                "org.gnome.Mutter.ScreenCast", None,
-            )
-            sess_path = sc.call_sync(
-                "CreateSession", GLib.Variant("(a{sv})", ({},)),
-                Gio.DBusCallFlags.NONE, 2500, None,
-            ).unpack()[0]
-            sess = Gio.DBusProxy.new_sync(
-                bus, Gio.DBusProxyFlags.NONE, None,
-                "org.gnome.Mutter.ScreenCast", sess_path,
-                "org.gnome.Mutter.ScreenCast.Session", None,
-            )
-            stream_path = sess.call_sync(
-                "RecordVirtual",
-                GLib.Variant("(a{sv})", ({
-                    "cursor-mode": GLib.Variant("u", 1),
-                    "is-platform": GLib.Variant("b", False),
-                },)),
-                Gio.DBusCallFlags.NONE, 2500, None,
-            ).unpack()[0]
-
-            node_id = [None]
-            stream = Gio.DBusProxy.new_sync(
-                bus, Gio.DBusProxyFlags.NONE, None,
-                "org.gnome.Mutter.ScreenCast", stream_path,
-                "org.gnome.Mutter.ScreenCast.Stream", None,
-            )
-
-            def _on_sig(_p, _s, sig, params):
-                if sig == "PipeWireStreamAdded":
-                    node_id[0] = params.unpack()[0]
-
-            stream.connect("g-signal", _on_sig)
-            sess.call_sync("Start", None, Gio.DBusCallFlags.NONE, 2500, None)
-
-            ctx = GLib.MainContext.default()
-            t0 = time.monotonic()
-            while node_id[0] is None and (time.monotonic() - t0) < 2.5:
-                ctx.iteration(False)
-                time.sleep(0.02)
-
-            if node_id[0] is None:
-                log("Timed out waiting for PipeWireStreamAdded")
-                try:
-                    sess.call_sync("Stop", None, Gio.DBusCallFlags.NONE, 2000, None)
-                except Exception:
-                    pass
-                return False
-
-            w = max(800, min(7680, int(w)))
-            h = max(600, min(4320, int(h)))
-            fps = max(30, min(240, int(fps)))
-            caps = f"video/x-raw,width={w},height={h},framerate=0/1,max-framerate={fps}/1"
-            gst = subprocess.Popen(
-                [
-                    "gst-launch-1.0", "-q",
-                    "pipewiresrc", f"path={node_id[0]}",
-                    "!", caps,
-                    "!", "fakesink", "sync=false", "silent=true",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._sc_sess = sess
-            self._gst = gst
-            time.sleep(0.55)
-            log(f"Virtual monitor Meta-0 ACTIVE at {w}x{h}@{fps}Hz (node={node_id[0]}, eDP-1 OFF)")
-            return True
-        except Exception as e:
-            log(f"Failed creating Meta-0: {e}")
-            self._stop_virtual_monitor()
-            return False
-
-    def _wait_portal_token_then_engage(self):
-        """First-time helper: waits until Sunshine saves portal_token, then switches to Meta-0."""
-        log("First-time portal authorization pending: keeping eDP-1 visible until portal_token is saved...")
-        for _ in range(120):
-            if not self.sunshine_active:
-                return
-            if os.path.exists(PORTAL_TOKEN):
-                log("portal_token detected! Engaging Meta-0 virtual display now.")
-                with self.lock:
-                    if self.sunshine_active and self.mode != "remote":
-                        if self._start_virtual_monitor(self.req_w, self.req_h, self.req_fps):
-                            self._backlight_off()
-                            self.mode = "remote"
-                            self.last_switch_ts = time.monotonic()
-                return
-            time.sleep(0.5)
-
+    # --- Sunshine handlers ---
     def handle_start(self, w: int, h: int, fps: int):
         with self.lock:
-            self.req_w, self.req_h, self.req_fps = w, h, fps
             self.sunshine_active = True
+            self.sunshine_mode = "remote"
+            self.last_switch_ts = time.monotonic()
             self._save_backlight()
             self._ensure_abnt2()
-            log(f"START Sunshine session: {w}x{h}@{fps}")
-            if not os.path.exists(PORTAL_TOKEN):
-                self.mode = "local"
-                threading.Thread(target=self._wait_portal_token_then_engage, daemon=True).start()
-                return "OK_WAIT_PORTAL"
-            if self._start_virtual_monitor(w, h, fps):
-                self._backlight_off()
-                self.mode = "remote"
-                self.last_switch_ts = time.monotonic()
-                return "OK_META0"
             self._backlight_off()
-            self.mode = "remote"
-            return "OK_FALLBACK"
-
-    def handle_wake_local(self):
-        now = time.monotonic()
-        with self.lock:
-            self.last_touchpad_ts = now
-            # Case 1: Sunshine/Moonlight active and currently in remote (Meta-0 / dark) mode
-            if self.sunshine_active and self.mode == "remote":
-                if now - self.last_switch_ts < 0.8:
-                    return "COOLDOWN"
-                log("TOUCHPAD detected! Turning laptop screen ON (eDP-1 1080p@144Hz)")
-                self.mode = "local"
-                self.last_switch_ts = now
-                self._stop_virtual_monitor()
-                self._backlight_on()
-                return "WOKE_LOCAL"
-            # Case 2: Native Windows RDP (3389/3390) dimmed laptop screen
-            if self._rdp_dimmed:
-                log("TOUCHPAD detected during RDP! Turning laptop screen ON for 20s")
-                self._rdp_dimmed = False
-                self._rdp_touchpad_until = now + 20.0
-                self._backlight_on()
-                return "WOKE_RDP"
-            if self._rdp_touchpad_until > now:
-                self._rdp_touchpad_until = now + 20.0
-            return "NOOP"
-
-    def handle_focus_remote(self):
-        now = time.monotonic()
-        with self.lock:
-            if not self.sunshine_active or self.mode != "local":
-                return "NOOP"
-            # Wait 0.8s after last touchpad touch so hand lifting doesn't bounce
-            if now - self.last_touchpad_ts < 0.8:
-                return "TOUCHPAD_RECENT"
-            if now - self.last_switch_ts < 1.0:
-                return "COOLDOWN"
-            if not os.path.exists(PORTAL_TOKEN):
-                return "WAIT_PORTAL"
-            log(f"REMOTE PC input detected! Turning laptop OFF and restoring {self.req_w}x{self.req_h}@{self.req_fps}Hz")
-            if self._start_virtual_monitor(self.req_w, self.req_h, self.req_fps):
-                self._backlight_off()
-                self.mode = "remote"
-                self.last_switch_ts = now
-                return "BACK_TO_REMOTE"
-            return "ERR"
+            log(f"START Sunshine session ({w}x{h}@{fps}) -> laptop screen OFF, ABNT2 locked")
+            return "OK"
 
     def handle_stop(self, lock_screen: bool = True):
         with self.lock:
             log(f"STOP Sunshine session (lock={lock_screen})")
             self.sunshine_active = False
-            self.mode = "idle"
-            self._stop_virtual_monitor()
+            self.sunshine_mode = "idle"
             self._backlight_on()
             if lock_screen:
                 subprocess.run(["loginctl", "lock-session"], capture_output=True, timeout=3)
             return "STOPPED"
 
-    def rdp_tcp_monitor_loop(self):
-        """Also handles backlight privacy for native GNOME RDP (mstsc.exe :3389/:3390)."""
-        was_rdp = False
+    # --- Input event handlers ---
+    def handle_local_input(self):
+        with self.lock:
+            self.last_local_input_ts = time.monotonic()
+            return "OK"
+
+    def handle_wake_local(self):
+        now = time.monotonic()
+        with self.lock:
+            self.last_local_input_ts = now
+            # 1) Active native GNOME RDP (:3390 / :3389)
+            if self.rdp_active and self.rdp_mode == "remote":
+                if now - self.last_switch_ts < 0.7:
+                    return "COOLDOWN"
+                log("TOUCHPAD detected during RDP! Turning laptop screen ON (eDP-1 1080p@144Hz)")
+                self.rdp_mode = "local"
+                self.last_switch_ts = now
+                if self.rdp_has_meta:
+                    self._apply_edp_and_meta()
+                self._backlight_on()
+                return "WOKE_RDP"
+            # 2) Active Sunshine / Moonlight
+            if self.sunshine_active and self.sunshine_mode == "remote":
+                if now - self.last_switch_ts < 0.7:
+                    return "COOLDOWN"
+                log("TOUCHPAD detected during Moonlight! Turning laptop screen ON")
+                self.sunshine_mode = "local"
+                self.last_switch_ts = now
+                self._backlight_on()
+                return "WOKE_SUNSHINE"
+            return "NOOP"
+
+    def handle_focus_remote(self):
+        now = time.monotonic()
+        with self.lock:
+            if now - self.last_local_input_ts < 0.75:
+                return "LOCAL_RECENT"
+            if now - self.last_switch_ts < 0.9:
+                return "COOLDOWN"
+            # 1) Active Sunshine / Moonlight
+            if self.sunshine_active and self.sunshine_mode == "local":
+                log("REMOTE Moonlight input detected! Turning laptop screen OFF immediately")
+                self.sunshine_mode = "remote"
+                self.last_switch_ts = now
+                self._backlight_off()
+                return "BACK_TO_SUNSHINE"
+            # 2) Active native GNOME RDP
+            if self.rdp_active and self.rdp_mode == "local":
+                log("REMOTE RDP input detected! Turning laptop screen OFF & restoring host resolution")
+                self.rdp_mode = "remote"
+                self.last_switch_ts = now
+                self._backlight_off()
+                if self.rdp_has_meta:
+                    self._apply_only_meta()
+                return "BACK_TO_RDP"
+            return "NOOP"
+
+    def rdp_monitor_loop(self):
+        """Monitors native GNOME RDP (:3390/:3389), enforces ONLY Meta-* while remote,
+        and instantly detects host PC clicks/typing via Mutter IdleMonitor when woken locally."""
         while True:
-            time.sleep(2.0)
             try:
-                is_rdp = has_active_rdp_tcp()
+                has_3390, has_3389 = has_active_rdp_tcp()
+                is_rdp = has_3390 or has_3389
                 now = time.monotonic()
+
                 with self.lock:
-                    if self.sunshine_active:
-                        was_rdp = is_rdp
-                        continue
                     if is_rdp:
-                        if not was_rdp:
-                            log("Native RDP (:3389/:3390) connected -> darkening laptop screen")
+                        state = self._get_display_state()
+                        has_meta = False
+                        eDP_active = True
+                        if state:
+                            _, _, _, metas, active_conns = self._find_monitors(state)
+                            has_meta = len(metas) > 0
+                            eDP_active = "eDP-1" in active_conns
+                        self.rdp_has_meta = has_meta
+
+                        if not self.rdp_active:
+                            log(f"Native RDP connected (3390={has_3390}, 3389={has_3389}, Meta={has_meta})")
+                            self.rdp_active = True
+                            self.rdp_mode = "remote"
+                            self.last_switch_ts = now
                             self._save_backlight()
+                            self._ensure_abnt2()
                             self._backlight_off()
-                            self._rdp_dimmed = True
-                            self._rdp_touchpad_until = 0.0
-                        elif not self._rdp_dimmed and now >= self._rdp_touchpad_until:
-                            log("Touchpad idle 20s during RDP -> re-darkening laptop screen")
-                            self._backlight_off()
-                            self._rdp_dimmed = True
-                    elif was_rdp:
-                        log("Native RDP (:3389/:3390) disconnected -> restoring laptop screen")
-                        self._rdp_dimmed = False
+                            if has_meta:
+                                self._apply_only_meta()
+                        elif self.rdp_mode == "remote":
+                            # If Meta-* appeared slightly after TCP handshake, enforce ONLY Meta-* now!
+                            if has_meta and eDP_active and (now - self.last_switch_ts >= 0.4):
+                                self._backlight_off()
+                                self._apply_only_meta()
+                                self.last_switch_ts = now
+                        elif self.rdp_mode == "local":
+                            # Poll IdleMonitor: if recent input occurred (<350ms) and NO physical laptop input
+                            # happened in the last 0.85s, it was 100% remote input from the host PC!
+                            if (now - self.last_local_input_ts) >= 0.85 and (now - self.last_switch_ts) >= 1.0:
+                                idle_ms = self._get_idle_ms()
+                                if idle_ms < 350:
+                                    log(f"HOST PC RDP input detected (idle={idle_ms}ms, local={now - self.last_local_input_ts:.2f}s ago) -> laptop OFF!")
+                                    self.rdp_mode = "remote"
+                                    self.last_switch_ts = now
+                                    self._backlight_off()
+                                    if has_meta:
+                                        self._apply_only_meta()
+                    elif self.rdp_active:
+                        log("Native RDP disconnected -> restoring laptop screen (eDP-1)")
+                        self.rdp_active = False
+                        self.rdp_mode = "idle"
+                        self.rdp_has_meta = False
                         self._backlight_on()
-                    was_rdp = is_rdp
+
+                # Poll fast (150ms) while RDP is awake locally for instant remote-click response;
+                # poll gently (1.0s) otherwise for ~0% CPU usage.
+                time.sleep(0.15 if (self.rdp_active and self.rdp_mode == "local") else 1.0)
             except Exception as e:
                 log(f"RDP monitor err: {e}")
+                time.sleep(1.0)
 
     def serve(self):
         os.makedirs(os.path.dirname(SOCK_PATH), exist_ok=True)
@@ -380,9 +438,9 @@ class SmartDisplayDaemon:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(SOCK_PATH)
         os.chmod(SOCK_PATH, 0o666)
-        srv.listen(16)
+        srv.listen(32)
 
-        threading.Thread(target=self.rdp_tcp_monitor_loop, daemon=True).start()
+        threading.Thread(target=self.rdp_monitor_loop, daemon=True).start()
         log(f"rdp-smart-display listening on {SOCK_PATH}")
 
         while True:
@@ -393,10 +451,12 @@ class SmartDisplayDaemon:
                 if not parts:
                     resp = "EMPTY"
                 elif parts[0] == "START":
-                    w = int(parts[1]) if len(parts) > 1 else 2560
-                    h = int(parts[2]) if len(parts) > 2 else 1440
+                    w = int(parts[1]) if len(parts) > 1 else 1920
+                    h = int(parts[2]) if len(parts) > 2 else 1080
                     fps = int(parts[3]) if len(parts) > 3 else 120
                     resp = self.handle_start(w, h, fps)
+                elif parts[0] == "LOCAL_INPUT":
+                    resp = self.handle_local_input()
                 elif parts[0] == "WAKE_LOCAL":
                     resp = self.handle_wake_local()
                 elif parts[0] == "FOCUS_REMOTE":
@@ -405,10 +465,16 @@ class SmartDisplayDaemon:
                     lock = "--no-lock" not in parts
                     resp = self.handle_stop(lock_screen=lock)
                 elif parts[0] == "STATUS":
-                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} rdp_dim={self._rdp_dimmed}"
+                    resp = (
+                        f"rdp={self.rdp_active}({self.rdp_mode},meta={self.rdp_has_meta}) "
+                        f"sunshine={self.sunshine_active}({self.sunshine_mode})"
+                    )
                 else:
                     resp = f"UNKNOWN:{raw}"
-                conn.sendall((resp + "\n").encode("utf-8"))
+                try:
+                    conn.sendall((resp + "\n").encode("utf-8"))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             except Exception as e:
                 log(f"Socket handler err: {e}")
             finally:
