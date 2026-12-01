@@ -206,6 +206,8 @@ HOST_KBD_NAME = "libvirtualhid Keyboard"
 
 # Linux evdev key codes
 K_LSHIFT, K_RSHIFT = 42, 54
+K_LCTRL, K_RALT = 29, 100
+K_Q, K_W = 16, 17
 K_GRAVE, K_APOSTROPHE, K_SEMICOLON, K_LEFTBRACE, K_RIGHTBRACE = 41, 40, 39, 26, 27
 K_102ND, K_RO = 86, 89
 K_A, K_E, K_I, K_O, K_U, K_C = 30, 18, 23, 24, 22, 46
@@ -217,7 +219,8 @@ class HostKeyboardDetector(threading.Thread):
 
     Moonlight sends keys by physical position, so the Ubuntu layout must match the host's.
     Only key-pair counters live in memory (nothing typed is stored or logged):
-      - ABNT2: `´`+vowel (LEFTBRACE), `ç`+vowel / `ç`+`~` (SEMICOLON), the ISO/ABNT-only keys (102ND / RO)
+      - ABNT2: `´`+vowel (LEFTBRACE), `ç`+vowel / `ç`+`~` (SEMICOLON), the ISO/ABNT-only keys (102ND / RO),
+        AltGr+Q/W/E (`/ ? °`)
       - US-Intl: `'`+c (ç), `'`+e/i/u (é í ú), `~`+a/o (Shift+GRAVE -> ã õ)
     """
 
@@ -232,6 +235,9 @@ class HostKeyboardDetector(threading.Thread):
         self.prev = None  # (code, shifted, ts)
         self.pending_acute = False  # `[`+vowel waits one key: `a[i]` in code is not an accent
         self.shift = False
+        self.lctrl = False
+        self.ralt = False
+        self.altgr_logged = False
         self.fds = {}  # path -> fd
 
     @staticmethod
@@ -282,6 +288,12 @@ class HostKeyboardDetector(threading.Thread):
         if code in (K_LSHIFT, K_RSHIFT):
             self.shift = value != 0
             return
+        if code == K_LCTRL:
+            self.lctrl = value != 0
+            return
+        if code == K_RALT:
+            self.ralt = value != 0
+            return
         if value != 1:
             return
         now = time.monotonic()
@@ -291,6 +303,12 @@ class HostKeyboardDetector(threading.Thread):
                 self._vote("br", 1, "acute+vowel")
         if code in (K_102ND, K_RO):
             self._vote("br", 2, "ISO/ABNT key")
+        if self.ralt and code in (K_Q, K_W, K_E):
+            if not self.altgr_logged:
+                # Windows AltGr = fake LCtrl + RAlt; if it leaks through, apps see Ctrl+/ instead of /
+                log(f"AltGr combo from host: LCtrl held too = {self.lctrl}")
+                self.altgr_logged = True
+            self._vote("br", 2, "AltGr+Q/W/E")
         prev = self.prev if self.prev and now - self.prev[2] < 1.5 else None
         self.prev = (code, self.shift, now)
         if not prev:
