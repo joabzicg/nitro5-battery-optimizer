@@ -143,11 +143,9 @@ def make_dtd(w: int, h: int, fps: int) -> bytes:
         vb = max(int(math.ceil(460.0 / v_period_est)) + 1, 20)
         vb = min(vb, 127)
         pclk_khz = int(round((w + hb) * (h + vb) * fps / 1000.0))
-        if pclk_khz <= 590000 or fps <= 60:
+        if pclk_khz <= 500000 or fps <= 60:
             break
-        if fps > 144:
-            fps = 144
-        elif fps > 120:
+        if fps > 120:
             fps = 120
         elif fps > 100:
             fps = 100
@@ -524,7 +522,7 @@ class SmartDisplayDaemon:
                 elif parts[0] == "PAIR_HDMI":
                     def _pair_bg():
                         with self.lock:
-                            self._plug_virtual_hdmi(2560, 1440, 144)
+                            self._plug_virtual_hdmi(2560, 1440, 120)
                             self._apply_mirror_1080p()
                         for _ in range(120):
                             if self.sunshine_active:
