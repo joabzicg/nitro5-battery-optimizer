@@ -153,17 +153,13 @@ def dtd_refresh(w: int, h: int, fps: int) -> float:
     return clk / ((w + hb) * (h + vb))
 
 
-def cadence_fps(w: int, h: int, client_fps: int) -> int:
-    """Display refresh for the virtual HDMI.
+FALLBACK_FPS = 144  # user's pick when the client's fps doesn't fit HDMI 2.0 (over the even 100 Hz)
 
-    If the client's fps doesn't fit HDMI 2.0, use the largest exact fraction of it that does
-    (200 -> 100, 240 -> 120): every frame then stays the same number of refreshes on the
-    client's monitor. 144 frames on a 200 Hz screen alternated 1 and 2 refreshes and looked
-    worse than 60 Hz even at 179 fps.
-    """
-    for k in range(1, 5):
-        f = round(client_fps / k)
-        if f >= 30 and abs(dtd_refresh(w, h, f) - f) < 0.5:
+
+def cadence_fps(w: int, h: int, client_fps: int) -> int:
+    """Display refresh for the virtual HDMI: the client's fps if it fits HDMI 2.0, else 144 Hz."""
+    for f in (client_fps, FALLBACK_FPS):
+        if abs(dtd_refresh(w, h, f) - f) < 0.5:
             return f
     return client_fps
 
