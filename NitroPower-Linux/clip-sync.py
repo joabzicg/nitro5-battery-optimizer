@@ -40,6 +40,7 @@ PORT = 47901
 CONF_DIR = os.path.expanduser("~/.config/clip-sync")
 TOKEN_FILE = os.path.join(CONF_DIR, "token")
 RECV_DIR = os.path.expanduser("~/.cache/clip-sync/recv")
+WIN_TEMPLATE = "/usr/local/share/clip-sync/clip-sync.ps1"
 MAX_FILES_BYTES = 2 * 1024 ** 3
 KEEP_RECV_DAYS = 3
 
@@ -70,6 +71,15 @@ def tailscale_ip() -> str | None:
         return out[0] if out else None
     except Exception:
         return None
+
+
+def render_windows_script(token: str, ip: str) -> tuple[str, bytes]:
+    """Windows script with this machine's token/IP baked in; version = template hash."""
+    tpl = open(WIN_TEMPLATE, encoding="ascii").read()
+    version = hashlib.sha256(tpl.encode()).hexdigest()[:12]
+    code = (tpl.replace("__SERVER_IP__", ip).replace("__PORT__", str(PORT))
+            .replace("__TOKEN__", token).replace("__VERSION__", version))
+    return version, code.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii")
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -311,7 +321,14 @@ class ClipSync:
                 old, self.conn = self.conn, conn
             if old is not None:
                 old.close()
-            log(f"PC connected: {addr[0]} ({hello.get('host', '?')})")
+            log(f"PC connected: {addr[0]} ({hello.get('host', '?')}, script {hello.get('version', 'antigo')})")
+            try:
+                version, code = render_windows_script(self.token, conn.getsockname()[0])
+                if hello.get("version") != version:
+                    log(f"pushing Windows script update -> {version}")
+                    self.outq.put(({"type": "update", "version": version}, code))
+            except OSError as e:
+                log(f"no Windows template to push: {e}")
             while True:
                 hlen = struct.unpack(">I", recv_exact(conn, 4))[0]
                 if hlen > 1 << 20:

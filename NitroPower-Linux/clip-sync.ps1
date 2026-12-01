@@ -8,6 +8,7 @@ param([switch]$Install)
 $ServerIP = '__SERVER_IP__'
 $Port = __PORT__
 $Token = '__TOKEN__'
+$Version = '__VERSION__'
 $MaxFiles = 2GB
 $AppDir = Join-Path $env:LOCALAPPDATA 'clip-sync'
 $LogFile = Join-Path $AppDir 'clip-sync.log'
@@ -208,6 +209,14 @@ function Receive-One($stream) {
             if ($col.Count) { Set-Clip { [Windows.Forms.Clipboard]::SetFileDropList($col) } }
             Log ('<- Ubuntu: arquivos ' + (@($hdr.names) -join ', '))
         }
+        'update' {
+            # New version pushed by the Ubuntu side: replace the installed copy and restart through the startup launcher
+            $code = Read-Exact $stream $size
+            [IO.File]::WriteAllBytes((Join-Path $AppDir 'clip-sync.ps1'), $code)
+            Log ('atualizando para a versao ' + $hdr.version)
+            Start-Process wscript.exe -ArgumentList ('"' + (Join-Path ([Environment]::GetFolderPath('Startup')) 'clip-sync.vbs') + '"')
+            [Environment]::Exit(0)
+        }
         default { if ($size) { $null = Read-Exact $stream $size } }
     }
     $script:lastSeq = [ClipSync.Native]::GetClipboardSequenceNumber()
@@ -221,7 +230,7 @@ while ($true) {
         $client.Connect($ServerIP, $Port)
         $client.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::KeepAlive, $true)
         $stream = $client.GetStream()
-        Send-Frame $stream @{ type = 'hello'; token = $Token; host = $env:COMPUTERNAME }
+        Send-Frame $stream @{ type = 'hello'; token = $Token; host = $env:COMPUTERNAME; version = $Version }
         $script:netStream = $stream
         Log "conectado no Ubuntu ($ServerIP)"
         $script:lastSeq = [ClipSync.Native]::GetClipboardSequenceNumber()
