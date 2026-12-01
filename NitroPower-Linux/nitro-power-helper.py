@@ -627,6 +627,27 @@ def cmd_set_battery_limiter(on: int):
     print(json.dumps({"ok": ok, "battery_limiter": int(val)}))
 
 
+def _is_ac_online() -> bool:
+    for p in sorted(glob.glob("/sys/class/power_supply/A*")):
+        if read_sysfs(os.path.join(p, "type")) == "Mains":
+            return read_sysfs(os.path.join(p, "online")) == "1"
+    return False
+
+
+BOOT_ECO_ULTRA_SPEC = {
+    "cores": 4, "boost": False, "epp": "power", "cpu_max_khz": 1400000,
+    "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
+    "igpu_dpm": "low", "abm": 4, "gtx_cap_mhz": 300,
+    "stapm_w": 8, "fast_w": 9, "tctl_c": 68, "tdc_a": 22, "edc_a": 30, "power_saving": True,
+}
+BOOT_ECO_AGIL_SPEC = {
+    "cores": 4, "boost": False, "epp": "balance_power", "cpu_max_khz": 1700000,
+    "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
+    "igpu_dpm": "cap700", "abm": 3, "gtx_cap_mhz": 300,
+    "stapm_w": 9, "fast_w": 10, "tctl_c": 72, "tdc_a": 24, "edc_a": 32, "power_saving": True,
+}
+
+
 def cmd_boot_guard(threshold_pct: int = 12):
     bat_dirs = sorted(glob.glob("/sys/class/power_supply/BAT*"))
     if not bat_dirs:
@@ -634,6 +655,8 @@ def cmd_boot_guard(threshold_pct: int = 12):
         return
     cap_s = read_sysfs(os.path.join(bat_dirs[0], "capacity"))
     cap = int(cap_s) if cap_s.isdigit() else 100
+    ac_online = _is_ac_online()
+
     if cap > threshold_pct:
         # Bateria normal: garante que nao ha flag antiga pendente
         try:
@@ -641,22 +664,19 @@ def cmd_boot_guard(threshold_pct: int = 12):
                 os.remove(ASK_SOURCE_FILE)
         except OSError:
             pass
-        print(json.dumps({"ok": True, "triggered": False, "bat_pct": cap}))
+        # Se ligou NA BATERIA: trava modo ECO em hardware ANTES mesmo do GDM abrir (nunca nasce em 25W!)
+        if not ac_online:
+            saved = read_sysfs("/home/joab/.local/share/nitro-power/manual-mode.txt")
+            spec = BOOT_ECO_ULTRA_SPEC if saved == "eco_ultra" else BOOT_ECO_AGIL_SPEC
+            hw = _enforce_hw_dict(spec)
+            print(json.dumps({"ok": True, "triggered": False, "early_eco": True, "bat_pct": cap, "hw": hw}))
+            return
+        print(json.dumps({"ok": True, "triggered": False, "early_eco": False, "ac": True, "bat_pct": cap}))
         return
 
     # Boot com bateria muito baixa (<= 12%, vindo da reserva de 5%):
-    # Arma ECO ULTRA + BYPASS 0W BAT (AC <= 20.5W) por seguranca antes do login!
-    for idx, cpu in enumerate(sorted([int(os.path.basename(p)[3:]) for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*")])):
-        if cpu == 0:
-            continue
-        op = f"/sys/devices/system/cpu/cpu{cpu}/online"
-        if os.path.exists(op):
-            write_sysfs(op, "1" if idx < 8 else "0")
-    write_sysfs("/sys/devices/system/cpu/cpufreq/boost", "0")
-    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-        write_sysfs(p, "powersave")
-    write_sysfs("/sys/module/pcie_aspm/parameters/policy", "powersupersave")
-    _enforce_eco_smu_async()
+    # Arma ECO ULTRA completo + BYPASS 0W BAT (AC <= 20.5W) por seguranca antes do login!
+    _enforce_hw_dict(BOOT_ECO_ULTRA_SPEC)
 
     if ensure_ec_sys():
         _stop_charger_keeper()
@@ -819,9 +839,8 @@ def cmd_set_igpu_dpm(mode: str, abm: int = -1):
     print(json.dumps({"ok": True, **res}))
 
 
-def cmd_enforce_hw(spec_json: str):
+def _enforce_hw_dict(spec: dict) -> dict:
     """Aplica e VERIFICA em hardware todos os registradores do preset numa unica chamada atomica."""
-    spec = json.loads(spec_json)
     # 1) CPU cores
     cores = max(2, min(6, int(spec.get("cores", 6))))
     target_threads = cores * 2
@@ -949,7 +968,7 @@ def cmd_enforce_hw(spec_json: str):
         1 for c in cpus
         if c == 0 or read_sysfs(f"/sys/devices/system/cpu/cpu{c}/online") != "0"
     )
-    print(json.dumps({
+    return {
         "ok": True,
         "cores": max(1, online_threads // 2),
         "boost": read_sysfs("/sys/devices/system/cpu/cpufreq/boost") == "1",
@@ -960,7 +979,11 @@ def cmd_enforce_hw(spec_json: str):
         "gtx_cap_mhz": gtx["gtx_cap_mhz"],
         "gtx_ok": gtx["ok"],
         "smu_ok": smu_ok,
-    }))
+    }
+
+
+def cmd_enforce_hw(spec_json: str):
+    print(json.dumps(_enforce_hw_dict(json.loads(spec_json))))
 
 
 def main():
