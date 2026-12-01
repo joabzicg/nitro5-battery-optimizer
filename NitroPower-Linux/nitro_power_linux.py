@@ -149,6 +149,11 @@ class LinuxHw:
             "label": "N/A", "busy": False, "sleeping": False,
             "watts": 0.0, "pstate": "", "temp_c": -1, "util": 0, "rtd3_supported": True,
         }
+        self._last_chg = {
+            "ok": False, "mode": "off", "label": "NORMAL (135W)", "keeper_alive": False,
+            "inhibit": False, "ichg_ma": 2624, "ac_limit_w": 133.1, "bat_live_w": 0.0, "battery_limiter": -1,
+        }
+        self._last_chg_ts = 0.0
         self.fan_mode = "AUTO"
 
     @staticmethod
@@ -452,6 +457,15 @@ class LinuxHw:
                 self._last_smu = res
         return self._last_smu
 
+    def read_charger(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        if force or (now - self._last_chg_ts >= 2.0):
+            self._last_chg_ts = now
+            res = run_helper("read-charger")
+            if isinstance(res, dict) and ("mode" in res or "ok" in res):
+                self._last_chg.update(res)
+        return self._last_chg
+
     def read_sys_flags(self) -> dict:
         boost = read_file("/sys/devices/system/cpu/cpufreq/boost", "1") == "1"
         epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "")
@@ -685,6 +699,8 @@ class NitroPowerWindow(QMainWindow):
         self.epp_btns = {}
         self.aspm_btns = {}
         self.fan_btns = {}
+        self.chg_btns = {}
+        self.btn_bat80 = None
 
         self.setWindowTitle("Nitro Power Linux  —  Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)")
         if os.path.exists(ICON_PATH):
@@ -916,6 +932,34 @@ class NitroPowerWindow(QMainWindow):
         ctrl_grid.addWidget(right, 50)
         body.addLayout(ctrl_grid, 0)
 
+        # 6. CI Carregador TI BQ24780S — Power Bank 30W / Bypass Bateria 0W / Limite AC
+        chg_card = self._card()
+        chg_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        cv = QVBoxLayout(chg_card); cv.setContentsMargins(14, 10, 14, 10); cv.setSpacing(7)
+        chg_top = QHBoxLayout(); chg_top.setSpacing(8)
+        c_hdr = QLabel("CI CARREGADOR TI BQ24780S · POWER BANK 30W / AC LIMIT")
+        c_hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-weight: bold; font-size: 12px;")
+        self.lbl_chg = QLabel("CI BQ24780S: lendo...")
+        self.lbl_chg.setStyleSheet(f"color: {SIG_CYAN}; font-family: Monospace; font-size: 11px;")
+        chg_top.addWidget(c_hdr); chg_top.addStretch(); chg_top.addWidget(self.lbl_chg)
+        cv.addLayout(chg_top)
+
+        chg_row = QHBoxLayout(); chg_row.setSpacing(8)
+        for ck, clbl in (
+            ("off", "NORMAL (135W)"),
+            ("bypass_25w", "BYPASS 0W BAT (AC 25W + ECO)"),
+            ("limit_25w", "CARGA LENTA (AC 25W + ECO)"),
+        ):
+            b = QPushButton(clbl)
+            b.clicked.connect(lambda _, m=ck, l=clbl: self.set_charger_mode(m, l))
+            self.chg_btns[ck] = b
+            chg_row.addWidget(b)
+        self.btn_bat80 = QPushButton("TRAVA 80%: --")
+        self.btn_bat80.clicked.connect(self.toggle_bat_limiter)
+        chg_row.addWidget(self.btn_bat80)
+        cv.addLayout(chg_row)
+        body.addWidget(chg_card, 0)
+
         # Rodape fixo, nunca cortado!
         self.lbl_status = QLabel("Pronto · Telemetria nativa Linux sysfs (0% wakeup GTX 1650)")
         self.lbl_status.setFixedHeight(28)
@@ -945,6 +989,16 @@ class NitroPowerWindow(QMainWindow):
             act = QAction(f"{p.title} ({p.sub})", self)
             act.triggered.connect(lambda _, pr=p: self.trigger_mode(pr.key, pr.title))
             menu.addAction(act)
+        menu.addSeparator()
+        a_bp = QAction("Power Bank 30W: BYPASS 0W BAT (+ ECO)", self)
+        a_bp.triggered.connect(lambda: self.set_charger_mode("bypass_25w", "BYPASS 0W BAT (AC 25W + ECO)"))
+        menu.addAction(a_bp)
+        a_lim = QAction("Power Bank 30W: CARGA LENTA 25W (+ ECO)", self)
+        a_lim.triggered.connect(lambda: self.set_charger_mode("limit_25w", "CARGA LENTA (AC 25W + ECO)"))
+        menu.addAction(a_lim)
+        a_norm = QAction("Carregador: NORMAL (135W)", self)
+        a_norm.triggered.connect(lambda: self.set_charger_mode("off", "NORMAL (135W)"))
+        menu.addAction(a_norm)
         menu.addSeparator()
         self.tray_detect_act = QAction("", self)
         self.tray_detect_act.triggered.connect(self.toggle_detect)
@@ -993,6 +1047,33 @@ class NitroPowerWindow(QMainWindow):
         set_detect_paused(self.detect_paused)
         self._update_detect_visual()
         self.lbl_status.setText("ROTINA DE DETECCAO PAUSADA para testes" if self.detect_paused else "Rotina de deteccao REATIVADA (tomada -> MONSTRO)")
+
+    def set_charger_mode(self, mode: str, label: str):
+        self.lbl_status.setText(f"Aplicando CI Carregador: {label}...")
+        def _w():
+            t0 = time.monotonic()
+            res = run_helper("charger-mode", mode)
+            if mode != "off":
+                # Ao ativar Power Bank 30W / Bypass, trava ECO ULTRA para nunca passar de 25W no AC!
+                self.ac_auto_monstro = False
+                self.hw.apply_preset(PRESETS[0], lock_manual=True, apply_brightness=False)
+                self.sig.set_hz.emit(PRESETS[0].hz)
+            self.hw.read_charger(force=True)
+            ms = int((time.monotonic() - t0) * 1000)
+            if res.get("ok"):
+                self.sig.status.emit(f"CI BQ24780S -> {label} ativo ({ms} ms)!")
+            else:
+                self.sig.status.emit(f"Erro CI BQ24780S: {res.get('error', 'falha')}")
+            self.sig.refresh.emit()
+        threading.Thread(target=_w, daemon=True).start()
+
+    def toggle_bat_limiter(self):
+        cur = self.hw.read_charger().get("battery_limiter", 0)
+        want = 0 if cur == 1 else 1
+        self.run_bg(
+            f"Trava 80% EC -> {'ON' if want else 'OFF'}",
+            lambda: (run_helper("set-battery-limiter", want), self.hw.read_charger(force=True)),
+        )
 
     def _update_detect_visual(self):
         if hasattr(self, "btn_detect"):
@@ -1076,13 +1157,18 @@ class NitroPowerWindow(QMainWindow):
             if early_boot:
                 time.sleep(2.0)  # aguarda GNOME Shell / gsd-power terminarem login
             bat = self.hw.read_battery()
+            chg = self.hw.read_charger(force=True)
             self.last_ac = bat["ac"]
             cur = get_saved_mode()
             target = None
-            if bat["ac"]:
+            if bat["ac"] and chg.get("mode", "off") == "off":
                 target = PRESETS[4]
                 self.ac_auto_monstro = True
                 self.hw.apply_preset(target, lock_manual=True)
+            elif bat["ac"] and chg.get("mode", "off") != "off":
+                target = PRESETS[0]
+                self.ac_auto_monstro = False
+                self.hw.apply_preset(target, lock_manual=True, apply_brightness=False)
             elif cur != "auto" and cur != "custom":
                 if cur in ("monstro", "desempenho"):
                     cur = "eco_agil"
@@ -1108,6 +1194,11 @@ class NitroPowerWindow(QMainWindow):
         if self.detect_paused:
             return
         if ac_online:
+            # Se modo Power Bank 30W / Bypass estiver ativo, NUNCA subir para MONSTRO ao plugar AC!
+            if self.hw.read_charger().get("mode", "off") != "off":
+                self.ac_auto_monstro = False
+                self.lbl_status.setText("AC detectado com CI BQ24780S limitado — mantendo ECO!")
+                return
             cur = get_saved_mode()
             if cur in ("", "monstro", "desempenho"):
                 cur = "eco_agil"
@@ -1172,10 +1263,16 @@ class NitroPowerWindow(QMainWindow):
         gtx_w = gtx["watts"]
 
         # Tray icon update
-        t_txt = "AC" if bat["ac"] else str(int(round(bat["watts"])))
-        t_col = SIG_BLUE if bat["ac"] else (SIG_GREEN if bat["watts"] <= 15.5 else SIG_AMBER if bat["watts"] <= 20.0 else SIG_RED)
+        chg = self.hw.read_charger()
+        chg_mode = chg.get("mode", "off")
+        if bat["ac"] and chg_mode != "off":
+            t_txt = "BP" if chg_mode.startswith("bypass") else "25"
+            t_col = SIG_GREEN
+        else:
+            t_txt = "AC" if bat["ac"] else str(int(round(bat["watts"])))
+            t_col = SIG_BLUE if bat["ac"] else (SIG_GREEN if bat["watts"] <= 15.5 else SIG_AMBER if bat["watts"] <= 20.0 else SIG_RED)
         self.tray.setIcon(self._make_tray_icon(t_txt, t_col, gtx_busy and not bat["ac"]))
-        w_lbl = "AC" if bat["ac"] else f"-{bat['watts']:.1f}W (~{bat['hours']:.1f}h)"
+        w_lbl = (f"AC {chg.get('label', '')}" if (bat["ac"] and chg_mode != "off") else ("AC" if bat["ac"] else f"-{bat['watts']:.1f}W (~{bat['hours']:.1f}h)"))
         self.tray.setToolTip(f"Nitro Power | {w_lbl} | Bat {bat['pct']}% | GTX {gtx_str}")
 
         if not self.isVisible() or self.isMinimized():
@@ -1213,6 +1310,22 @@ class NitroPowerWindow(QMainWindow):
         _set_sub(self.epp_btns, epp_key)
         _set_sub(self.aspm_btns, flags["aspm"])
         _set_sub(self.fan_btns, self.hw.fan_mode)
+        _set_sub(self.chg_btns, chg_mode)
+        bat_lim = chg.get("battery_limiter", -1)
+        if self.btn_bat80 is not None:
+            self.btn_bat80.setText(f"TRAVA 80%: {'ON' if bat_lim == 1 else ('OFF' if bat_lim == 0 else 'N/A')}")
+            want80 = "true" if bat_lim == 1 else "false"
+            if self.btn_bat80.property("subactive") != want80:
+                self.btn_bat80.setProperty("subactive", want80)
+                self.btn_bat80.style().unpolish(self.btn_bat80); self.btn_bat80.style().polish(self.btn_bat80)
+        if chg.get("ok"):
+            bw = chg.get("bat_live_w", 0.0)
+            lim_w = chg.get("ac_limit_w", 133.1)
+            inh_s = "INHIBIT ON" if chg.get("inhibit") else f"Ichg {chg.get('ichg_ma', 0)}mA"
+            self.lbl_chg.setText(f"CI BQ24780S: {chg.get('label', '')} | {inh_s} · AC<={lim_w:.1f}W · Bat {bw:+.1f}W")
+            self.lbl_chg.setStyleSheet(f"color: {SIG_GREEN if chg_mode != 'off' else SIG_CYAN}; font-family: Monospace; font-size: 11px;")
+        else:
+            self.lbl_chg.setText("CI BQ24780S: ec_sys indisponivel")
 
         if not self.sl_br.isSliderDown():
             self.sl_br.blockSignals(True)
@@ -1237,9 +1350,20 @@ class NitroPowerWindow(QMainWindow):
 
         # Meters (100% dados reais de sensores — ZERO estimativas!)
         if bat["ac"]:
-            self.m_watts.setText(f"+{bat['watts']:.1f} W" if bat["charging"] else "TOMADA")
-            self.m_watts.setStyleSheet(f"color: {SIG_BLUE}; font-family: Monospace; font-size: 21px; font-weight: bold;")
-            self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Carregando' if bat['charging'] else 'AC'}")
+            if chg.get("ok") and chg.get("inhibit"):
+                bw = chg.get("bat_live_w", 0.0)
+                self.m_watts.setText("BYPASS 0W")
+                self.m_watts.setStyleSheet(f"color: {SIG_GREEN}; font-family: Monospace; font-size: 21px; font-weight: bold;")
+                self.m_watts_sub.setText(f"AC<={chg.get('ac_limit_w', 25.6):.0f}W · Bat {bw:+.1f}W")
+            elif chg.get("ok") and chg_mode != "off":
+                bw = chg.get("bat_live_w", 0.0)
+                self.m_watts.setText(f"{bw:+.1f} W")
+                self.m_watts.setStyleSheet(f"color: {SIG_GREEN}; font-family: Monospace; font-size: 21px; font-weight: bold;")
+                self.m_watts_sub.setText(f"AC<={chg.get('ac_limit_w', 25.6):.0f}W · Carga Lenta")
+            else:
+                self.m_watts.setText(f"+{bat['watts']:.1f} W" if bat["charging"] else "TOMADA")
+                self.m_watts.setStyleSheet(f"color: {SIG_BLUE}; font-family: Monospace; font-size: 21px; font-weight: bold;")
+                self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Carregando' if bat['charging'] else 'AC'}")
         else:
             self.m_watts.setText(f"-{bat['watts']:.2f} W")
             self.m_watts.setStyleSheet(f"color: {t_col}; font-family: Monospace; font-size: 21px; font-weight: bold;")

@@ -10,11 +10,40 @@ import json
 import os
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
+import time
 
 LOCK_FILE = "/run/nitro-power-smu.lock"
+EC_LOCK_FILE = "/run/nitro-power-ec.lock"
+EC_IO = "/sys/kernel/debug/ec/ec0/io"
+CHARGER_PID_FILE = "/run/nitro-power-charger.pid"
+CHARGER_STATE_FILE = "/run/nitro-power-charger.json"
+CHARGER_LOG_FILE = "/run/nitro-power-charger.log"
+BAT_LIMITER_PATH = "/sys/devices/platform/acer-wmi/nitro_sense/battery_limiter"
 RYZENADJ = shutil.which("ryzenadj") or "/usr/local/bin/ryzenadj"
+
+# TI BQ24780S (ManufacturerID=0x0040, DeviceID=0x0032) via Compal EC SMBus (0x60..0x88)
+# Calibrado no AN515-44 (RAC = 5 mOhm -> corrente real = reg * 2 mA; a 20V PD: W = reg * 0.04)
+BQ_ADDR = 0x12
+BQ_REG_OPT0 = 0x12
+BQ_REG_ICHG = 0x14
+BQ_REG_VCHG = 0x15
+BQ_REG_IIN = 0x3F
+BQ_DEFAULT_OPT0 = 0x6108
+BQ_DEFAULT_ICHG = 0x0A40   # 2624 mA
+BQ_DEFAULT_VCHG = 0x44C0   # 17600 mV
+BQ_DEFAULT_IIN = 0x0D00    # 3328 * 2 = 6656 mA (~130W @ 19.5V)
+
+CHARGER_MODES = {
+    # mode: (inhibit, ichg_reg, iin_reg, label)
+    # Nota: InputCurrent (0x3F) no BQ24780S usa passos de 0x0080 (128): 0x0200=20.5W, 0x0280=25.6W
+    "bypass_25w": (True, 0x0000, 0x0200, "BYPASS 0W BAT · Teto AC 20.5W"),
+    "limit_25w": (False, 0x0200, 0x0280, "CARGA LENTA · Teto AC 25.6W"),
+    "bypass_15w": (True, 0x0000, 0x0180, "BYPASS 0W BAT · Teto AC 15.4W"),
+}
 
 
 def write_sysfs(path: str, value: str) -> bool:
@@ -290,6 +319,313 @@ def cmd_set_fans(mode: str, pct: int = 50):
     print(json.dumps({"ok": False, "error": "Backend de fan Acer nao encontrado"}))
 
 
+def with_ec_lock(fn):
+    os.makedirs(os.path.dirname(EC_LOCK_FILE), exist_ok=True)
+    with open(EC_LOCK_FILE, "w", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def ensure_ec_sys() -> bool:
+    if os.path.exists(EC_IO):
+        return True
+    subprocess.run(["modprobe", "ec_sys", "write_support=1"], capture_output=True, timeout=4)
+    return os.path.exists(EC_IO)
+
+
+def _ec_read_word(f, addr: int, reg: int):
+    f.seek(0x64); f.write(b"\x00\x00")
+    f.seek(0x61); f.write(b"\x00")
+    f.seek(0x62); f.write(bytes([addr]))
+    f.seek(0x63); f.write(bytes([reg]))
+    f.seek(0x88); f.write(b"\x00")
+    f.seek(0x84); f.write(b"\x00")
+    f.seek(0x60); f.write(b"\x09")  # Read Word
+    st = 0
+    for _ in range(80):
+        f.seek(0x61)
+        st = f.read(1)[0]
+        if st & 0x80:
+            break
+        time.sleep(0.002)
+    f.seek(0x64)
+    val = struct.unpack("<H", f.read(2))[0]
+    return st, val
+
+
+def _ec_write_word(f, addr: int, reg: int, val: int) -> int:
+    f.seek(0x61); f.write(b"\x00")
+    f.seek(0x62); f.write(bytes([addr]))
+    f.seek(0x63); f.write(bytes([reg]))
+    f.seek(0x88); f.write(b"\x00")
+    f.seek(0x84); f.write(b"\x02")
+    f.seek(0x64); f.write(struct.pack("<H", val & 0xFFFF))
+    f.seek(0x60); f.write(b"\x08")  # Write Word
+    st = 0
+    for _ in range(80):
+        f.seek(0x61)
+        st = f.read(1)[0]
+        if st & 0x80:
+            break
+        time.sleep(0.002)
+    return st
+
+
+def _keeper_pid_alive() -> int:
+    try:
+        pid_s = read_sysfs(CHARGER_PID_FILE)
+        if not pid_s.isdigit():
+            return 0
+        pid = int(pid_s)
+        os.kill(pid, 0)
+        cmdline = read_sysfs(f"/proc/{pid}/cmdline")
+        if "charger-keeper" in cmdline:
+            return pid
+    except OSError:
+        pass
+    return 0
+
+
+def _stop_charger_keeper():
+    pid = _keeper_pid_alive()
+    if pid > 0:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(25):
+            if _keeper_pid_alive() == 0:
+                break
+            time.sleep(0.05)
+        if _keeper_pid_alive() > 0:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    for p in (CHARGER_PID_FILE, CHARGER_STATE_FILE):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _bq_restore_defaults():
+    if not ensure_ec_sys():
+        return False
+
+    def _run():
+        with open(EC_IO, "r+b", buffering=0) as f:
+            _ec_write_word(f, BQ_ADDR, BQ_REG_OPT0, BQ_DEFAULT_OPT0)
+            _ec_write_word(f, BQ_ADDR, BQ_REG_VCHG, BQ_DEFAULT_VCHG)
+            _ec_write_word(f, BQ_ADDR, BQ_REG_ICHG, BQ_DEFAULT_ICHG)
+            _ec_write_word(f, BQ_ADDR, BQ_REG_IIN, BQ_DEFAULT_IIN)
+        return True
+
+    try:
+        return with_ec_lock(_run)
+    except OSError:
+        return False
+
+
+def _keeper_log(msg: str):
+    try:
+        ts = time.strftime("%H:%M:%S")
+        ms = int((time.time() % 1) * 1000)
+        with open(CHARGER_LOG_FILE, "a", encoding="utf-8") as lf:
+            lf.write(f"[{ts}.{ms:03d}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _enforce_eco_smu_async():
+    if not os.path.isfile(RYZENADJ):
+        return
+    try:
+        subprocess.Popen(
+            [
+                RYZENADJ,
+                "--stapm-limit=8000",
+                "--fast-limit=9000",
+                "--slow-limit=8000",
+                "--tctl-temp=68",
+                "--vrm-current=22000",
+                "--vrmmax-current=30000",
+                "--power-saving",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def cmd_charger_keeper(mode: str):
+    if mode not in CHARGER_MODES or not ensure_ec_sys():
+        sys.exit(1)
+    inhibit, ichg_reg, iin_reg, label = CHARGER_MODES[mode]
+
+    stop_flag = {"stop": False}
+
+    def _on_term(_sig, _frame):
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    # Usa a configuracao padrao do Acer EC (0x6108) alterando apenas bit 0 (CHRG_INHIBIT)
+    target_opt0 = (BQ_DEFAULT_OPT0 | 0x0001) if inhibit else (BQ_DEFAULT_OPT0 & ~0x0001)
+
+    with open(CHARGER_PID_FILE, "w", encoding="utf-8") as pf:
+        pf.write(str(os.getpid()))
+    with open(CHARGER_STATE_FILE, "w", encoding="utf-8") as sf:
+        json.dump({"mode": mode, "label": label, "inhibit": inhibit, "ichg_ma": ichg_reg, "iin_reg": iin_reg, "ac_limit_w": round(iin_reg * 0.04, 1)}, sf)
+    try:
+        open(CHARGER_LOG_FILE, "w", encoding="utf-8").close()
+    except OSError:
+        pass
+    _keeper_log(f"START mode={mode} opt0=0x{target_opt0:04X} ichg=0x{ichg_reg:04X} iin=0x{iin_reg:04X} ({iin_reg*0.04:.1f}W)")
+
+    last_ac = read_sysfs("/sys/class/power_supply/ACAD/online")
+    last_smu_ts = 0.0
+    _enforce_eco_smu_async()
+    last_smu_ts = time.monotonic()
+
+    while not stop_flag["stop"]:
+        cur_ac = read_sysfs("/sys/class/power_supply/ACAD/online")
+        now_m = time.monotonic()
+        if cur_ac != last_ac:
+            _keeper_log(f"AC_CHANGE {last_ac}->{cur_ac} (re-locking SMU 8W/9W)")
+            last_ac = cur_ac
+            _enforce_eco_smu_async()
+            last_smu_ts = now_m
+        elif now_m - last_smu_ts >= 4.0:
+            _enforce_eco_smu_async()
+            last_smu_ts = now_m
+
+        def _tick():
+            with open(EC_IO, "r+b", buffering=0) as f:
+                # Primeiro limita InputCurrent (0x3F), depois CHRG_INHIBIT (0x12), ChargeCurrent (0x14) e ChargeVoltage (0x15)
+                _ec_write_word(f, BQ_ADDR, BQ_REG_IIN, iin_reg)
+                _ec_write_word(f, BQ_ADDR, BQ_REG_OPT0, target_opt0)
+                _ec_write_word(f, BQ_ADDR, BQ_REG_ICHG, ichg_reg)
+                if inhibit:
+                    _ec_write_word(f, BQ_ADDR, BQ_REG_VCHG, 0x0000)
+
+        try:
+            with_ec_lock(_tick)
+        except OSError:
+            pass
+
+        # Dorme apenas 80ms (4x20ms) para esmagar qualquer janela de overwrite do EC!
+        for _ in range(4):
+            if stop_flag["stop"]:
+                break
+            time.sleep(0.02)
+
+    _keeper_log("STOP restoring defaults")
+    _bq_restore_defaults()
+
+
+def cmd_charger_mode(mode: str):
+    if mode in ("off", "normal"):
+        _stop_charger_keeper()
+        ok = _bq_restore_defaults()
+        print(json.dumps({"ok": ok, "mode": "off", "label": "NORMAL (135W)"}))
+        return
+
+    if mode not in CHARGER_MODES:
+        print(json.dumps({"ok": False, "error": f"modo charger invalido: {mode}"}))
+        return
+
+    if not ensure_ec_sys():
+        print(json.dumps({"ok": False, "error": "ec_sys indisponivel (Secure Boot deve estar OFF)"}))
+        return
+
+    _stop_charger_keeper()
+    # Inicia daemon keeper em background desacoplado
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "charger-keeper", mode],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    # Aguarda ate 0.8s o keeper aplicar a primeira escrita
+    for _ in range(16):
+        if _keeper_pid_alive() > 0 and os.path.exists(CHARGER_STATE_FILE):
+            break
+        time.sleep(0.05)
+
+    inhibit, ichg_reg, iin_reg, label = CHARGER_MODES[mode]
+    print(json.dumps({
+        "ok": _keeper_pid_alive() > 0,
+        "mode": mode,
+        "label": label,
+        "inhibit": inhibit,
+        "ichg_ma": ichg_reg,
+        "ac_limit_w": round(iin_reg * 0.04, 1),
+    }))
+
+
+def cmd_read_charger():
+    lim_s = read_sysfs(BAT_LIMITER_PATH)
+    bat_lim = int(lim_s) if lim_s.isdigit() else -1
+    pid = _keeper_pid_alive()
+    mode = "off"
+    label = "NORMAL (135W)"
+    if pid > 0 and os.path.exists(CHARGER_STATE_FILE):
+        try:
+            st_j = json.loads(read_sysfs(CHARGER_STATE_FILE) or "{}")
+            mode = st_j.get("mode", "off")
+            label = st_j.get("label", label)
+        except Exception:
+            pass
+
+    if not ensure_ec_sys():
+        print(json.dumps({"ok": False, "mode": mode, "label": label, "battery_limiter": bat_lim, "error": "ec_sys indisponivel"}))
+        return
+
+    def _run():
+        with open(EC_IO, "r+b", buffering=0) as f:
+            st0, opt0 = _ec_read_word(f, BQ_ADDR, BQ_REG_OPT0)
+            st1, ichg = _ec_read_word(f, BQ_ADDR, BQ_REG_ICHG)
+            st2, iin = _ec_read_word(f, BQ_ADDR, BQ_REG_IIN)
+            stb, raw_i = _ec_read_word(f, 0x16, 0x0A)
+            stv, v_mv = _ec_read_word(f, 0x16, 0x09)
+        bat_ma = struct.unpack("<h", struct.pack("<H", raw_i))[0] if stb == 0x80 else 0
+        bat_w = round((bat_ma * v_mv) / 1e6, 2) if (stb == 0x80 and stv == 0x80) else 0.0
+        return {
+            "ok": (st0 == 0x80 and st1 == 0x80 and st2 == 0x80),
+            "mode": mode,
+            "label": label,
+            "keeper_alive": pid > 0,
+            "opt0": opt0,
+            "inhibit": bool(opt0 & 0x0001),
+            "ichg_ma": ichg,
+            "iin_reg": iin,
+            "ac_limit_w": round(iin * 0.04, 1),
+            "bat_live_ma": bat_ma,
+            "bat_live_w": bat_w,
+            "battery_limiter": bat_lim,
+        }
+
+    try:
+        print(json.dumps(with_ec_lock(_run)))
+    except OSError as e:
+        print(json.dumps({"ok": False, "mode": mode, "label": label, "battery_limiter": bat_lim, "error": str(e)}))
+
+
+def cmd_set_battery_limiter(on: int):
+    val = "1" if on else "0"
+    ok = write_sysfs(BAT_LIMITER_PATH, val)
+    print(json.dumps({"ok": ok, "battery_limiter": int(val)}))
+
+
 def cmd_read_rapl():
     pkg = read_sysfs("/sys/class/powercap/intel-rapl:0/energy_uj")
     core = read_sysfs("/sys/class/powercap/intel-rapl:0:0/energy_uj")
@@ -316,6 +652,14 @@ def main():
         cmd_read_smu()
     elif cmd == "read-rapl":
         cmd_read_rapl()
+    elif cmd == "read-charger":
+        cmd_read_charger()
+    elif cmd == "charger-mode" and len(sys.argv) >= 3:
+        cmd_charger_mode(sys.argv[2])
+    elif cmd == "charger-keeper" and len(sys.argv) >= 3:
+        cmd_charger_keeper(sys.argv[2])
+    elif cmd == "set-battery-limiter" and len(sys.argv) >= 3:
+        cmd_set_battery_limiter(int(sys.argv[2]))
     elif cmd == "apply-smu" and len(sys.argv) >= 8:
         cmd_apply_smu(*[int(x) for x in sys.argv[2:8]])
     elif cmd == "set-cores" and len(sys.argv) >= 3:
