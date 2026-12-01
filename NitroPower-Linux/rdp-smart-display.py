@@ -143,6 +143,31 @@ def make_dtd(w: int, h: int, fps: int) -> bytes:
     return bytes(b)
 
 
+def dtd_refresh(w: int, h: int, fps: int) -> float:
+    """Refresh rate make_dtd actually produces for this request (it lowers fps to fit HDMI 2.0)."""
+    d = make_dtd(w, h, fps)
+    clk = struct.unpack_from("<H", d, 0)[0] * 10_000
+    hb = d[3] | ((d[4] & 0x0F) << 8)
+    vb = d[6] | ((d[7] & 0x0F) << 8)
+    w, h = max(800, min(4096, int(w))), max(600, min(2160, int(h)))
+    return clk / ((w + hb) * (h + vb))
+
+
+def cadence_fps(w: int, h: int, client_fps: int) -> int:
+    """Display refresh for the virtual HDMI.
+
+    If the client's fps doesn't fit HDMI 2.0, use the largest exact fraction of it that does
+    (200 -> 100, 240 -> 120): every frame then stays the same number of refreshes on the
+    client's monitor. 144 frames on a 200 Hz screen alternated 1 and 2 refreshes and looked
+    worse than 60 Hz even at 179 fps.
+    """
+    for k in range(1, 5):
+        f = round(client_fps / k)
+        if f >= 30 and abs(dtd_refresh(w, h, f) - f) < 0.5:
+            return f
+    return client_fps
+
+
 def build_hdmi20_edid(req_w: int, req_h: int, req_fps: int) -> bytes:
     """Builds a valid 256-byte HDMI 2.0 EDID with exact requested mode + fallback + 1920x1080@144."""
     modes = [(req_w, req_h, req_fps)]
@@ -458,6 +483,7 @@ class SmartDisplayDaemon:
         self.req_w = 2560
         self.req_h = 1440
         self.req_fps = 120
+        self.disp_fps = 120  # virtual HDMI refresh actually used (see cadence_fps)
         self.last_local_input_ts = 0.0
         self.last_switch_ts = 0.0
         self._bus = None
@@ -637,6 +663,7 @@ class SmartDisplayDaemon:
     def handle_start(self, w: int, h: int, fps: int):
         with self.lock:
             self.req_w, self.req_h, self.req_fps = w, h, fps
+            fps = self.disp_fps = cadence_fps(w, h, fps)
             self.sunshine_active = True
             self.kbd.enabled = True
             self._set_layout(self.kbd.layout)
@@ -681,10 +708,10 @@ class SmartDisplayDaemon:
                 return "LOCAL_RECENT"
             if now - self.last_switch_ts < 0.9:
                 return "COOLDOWN"
-            log(f"HOST PC input detected! Turning laptop OFF & snapping back to {self.req_w}x{self.req_h}@{self.req_fps}Hz")
+            log(f"HOST PC input detected! Turning laptop OFF & snapping back to {self.req_w}x{self.req_h}@{self.disp_fps}Hz")
             self.mode = "remote"
             self.last_switch_ts = now
-            self._apply_only_hdmi(self.req_w, self.req_h, self.req_fps)
+            self._apply_only_hdmi(self.req_w, self.req_h, self.disp_fps)
             self._set_layout(self.kbd.layout)
             return "BACK_TO_REMOTE"
 
@@ -734,7 +761,7 @@ class SmartDisplayDaemon:
                     resp = self.handle_stop()
                 elif parts[0] == "STATUS":
                     dpms = open(EDP_DPMS_PATH).read().strip() if os.path.exists(EDP_DPMS_PATH) else "?"
-                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms} host_kbd={self.kbd.layout} kbd_score={self.kbd.score}"
+                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} display={self.disp_fps}Hz eDP_dpms={dpms} host_kbd={self.kbd.layout} kbd_score={self.kbd.score}"
                 else:
                     resp = f"UNKNOWN:{raw}"
                 try:
