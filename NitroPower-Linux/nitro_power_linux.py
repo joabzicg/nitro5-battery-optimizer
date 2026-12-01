@@ -229,20 +229,36 @@ class LinuxHw:
         if not self._gtx_pci:
             return {"label": "N/A", "busy": False, "sleeping": False, "watts": 0.0, "pstate": "", "temp_c": -1, "util": 0, "rtd3_supported": False}
         st = read_file(os.path.join(self._gtx_pci, "power", "runtime_status"), "unknown")
-        if st == "suspended":
+        ps = read_file(os.path.join(self._gtx_pci, "power_state"), "D0")
+        if st == "suspended" or ps in ("D3cold", "D3hot"):
+            lbl = "D3cold · 0.0W" if ps == "D3cold" else "D3 SLEEP · 0.0W"
             self._last_gtx = {
-                "label": "D3 SLEEP", "busy": False, "sleeping": True,
-                "watts": 0.0, "pstate": "D3", "temp_c": -1, "util": 0, "rtd3_supported": True,
+                "label": lbl, "busy": False, "sleeping": True,
+                "watts": 0.0, "pstate": ps if ps != "D0" else "D3", "temp_c": -1, "util": 0, "rtd3_supported": True,
             }
             return self._last_gtx
 
-        # GPU ja esta acordada (D0): le dados 100% reais do driver/nvidia-smi (0% wakeup extra!)
+        pci_addr = os.path.basename(self._gtx_pci)
+        pwr_txt = read_file(f"/proc/driver/nvidia/gpus/{pci_addr}/power", "")
+        rtd3_ok = ("Runtime D3 status:" in pwr_txt and "Enabled" in pwr_txt)
+
+        # CRITICO p/ D3cold: quando RTD3 esta ativo e runtime_usage == 0 (ou suspending),
+        # NUNCA chamar nvidia-smi! Chamar nvidia-smi a cada 2s reinicia o timer do RTD3
+        # e impede a GTX de dormir em D3cold (0.0W)!
+        if rtd3_ok:
+            rt_use = read_file(os.path.join(self._gtx_pci, "power", "runtime_usage"), "0")
+            if st == "suspending" or rt_use == "0":
+                self._last_gtx = {
+                    "label": "D3 READY", "busy": False, "sleeping": False,
+                    "watts": 0.0, "pstate": "P8", "temp_c": -1, "util": 0, "rtd3_supported": True,
+                }
+                return self._last_gtx
+
+        # GPU acordada em uso real (ou RTD3 indisponivel): le dados reais do nvidia-smi
         now = time.monotonic()
-        if now - self._last_gtx_smi_ts >= 2.0 or not self._last_gtx.get("pstate"):
+        poll_interval = 12.0 if rtd3_ok else 2.0
+        if now - self._last_gtx_smi_ts >= poll_interval or not self._last_gtx.get("pstate"):
             self._last_gtx_smi_ts = now
-            pci_addr = os.path.basename(self._gtx_pci)
-            pwr_txt = read_file(f"/proc/driver/nvidia/gpus/{pci_addr}/power", "")
-            rtd3_ok = "Not supported" not in pwr_txt
             pstate, watts, temp_c, util = "D0", 0.0, -1, 0
             if shutil.which("nvidia-smi"):
                 try:

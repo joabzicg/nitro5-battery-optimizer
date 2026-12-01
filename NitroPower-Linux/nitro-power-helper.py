@@ -648,10 +648,76 @@ BOOT_ECO_AGIL_SPEC = {
 }
 
 
+def _fix_nvidia_rtd3_linux7() -> dict:
+    """Contorna o bug do Linux 7.0 (kthreads em nullfs -> NVIDIA Issue #1507):
+    No boot, o nv-probe kthread falha filp_open(/sys/bus/pci/.../config) e marca
+    'Runtime D3 status: Not supported'. Refazer unbind/bind em contexto userspace
+    antes do display-manager restaura D3cold (0.0W) nativo na GTX 1650!"""
+    res = {"removed_nv_audio": False, "rebound": False, "rtd3_enabled": False}
+    # 1) Remove 0000:01:00.1 (NVIDIA HDMI Audio 10de:10fa), igual auto-energia.ps1 do Win11
+    nv_aud = "/sys/bus/pci/devices/0000:01:00.1/remove"
+    if os.path.exists(nv_aud):
+        res["removed_nv_audio"] = write_sysfs(nv_aud, "1")
+
+    pwr_p = "/proc/driver/nvidia/gpus/0000:01:00.0/power"
+    for _ in range(30):
+        if os.path.exists(pwr_p):
+            break
+        time.sleep(0.2)
+    if not os.path.exists(pwr_p):
+        return res
+
+    txt = read_sysfs(pwr_p)
+    if "Runtime D3 status:" in txt and "Enabled" in txt:
+        write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
+        write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
+        res["rtd3_enabled"] = True
+        return res
+
+    if "Not supported" not in txt:
+        return res
+
+    # Para nvidia-persistenced se o udev ja tiver subido
+    subprocess.run(["systemctl", "stop", "nvidia-persistenced.service"], capture_output=True, timeout=5)
+    # Descarrega modulos dependentes antes do unbind
+    for _ in range(5):
+        r = subprocess.run(
+            ["modprobe", "-r", "nvidia_drm", "nvidia_modeset", "nvidia_uvm"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if r.returncode == 0:
+            break
+        time.sleep(0.3)
+
+    unbind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/unbind", "0000:01:00.0")
+    if unbind_ok:
+        time.sleep(0.4)
+        bind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/bind", "0000:01:00.0")
+        if not bind_ok:
+            write_sysfs("/sys/bus/pci/rescan", "1")
+            time.sleep(0.5)
+            bind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/bind", "0000:01:00.0")
+        res["rebound"] = bind_ok
+        time.sleep(0.4)
+
+    # Recarrega nvidia_drm (traz nvidia_modeset) e nvidia_uvm para GDM/Wayland/Sunshine
+    subprocess.run(["modprobe", "nvidia_drm"], capture_output=True, timeout=10)
+    subprocess.run(["modprobe", "nvidia_uvm"], capture_output=True, timeout=10)
+    # Remove audio novamente caso rescan tenha recriado
+    if os.path.exists(nv_aud):
+        write_sysfs(nv_aud, "1")
+    write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
+    write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
+    txt2 = read_sysfs(pwr_p)
+    res["rtd3_enabled"] = ("Runtime D3 status:" in txt2 and "Enabled" in txt2)
+    return res
+
+
 def cmd_boot_guard(threshold_pct: int = 12):
+    rtd3_fix = _fix_nvidia_rtd3_linux7()
     bat_dirs = sorted(glob.glob("/sys/class/power_supply/BAT*"))
     if not bat_dirs:
-        print(json.dumps({"ok": True, "triggered": False, "reason": "no_battery"}))
+        print(json.dumps({"ok": True, "triggered": False, "reason": "no_battery", "rtd3_fix": rtd3_fix}))
         return
     cap_s = read_sysfs(os.path.join(bat_dirs[0], "capacity"))
     cap = int(cap_s) if cap_s.isdigit() else 100
@@ -669,9 +735,9 @@ def cmd_boot_guard(threshold_pct: int = 12):
             saved = read_sysfs("/home/joab/.local/share/nitro-power/manual-mode.txt")
             spec = BOOT_ECO_ULTRA_SPEC if saved == "eco_ultra" else BOOT_ECO_AGIL_SPEC
             hw = _enforce_hw_dict(spec)
-            print(json.dumps({"ok": True, "triggered": False, "early_eco": True, "bat_pct": cap, "hw": hw}))
+            print(json.dumps({"ok": True, "triggered": False, "early_eco": True, "bat_pct": cap, "rtd3_fix": rtd3_fix, "hw": hw}))
             return
-        print(json.dumps({"ok": True, "triggered": False, "early_eco": False, "ac": True, "bat_pct": cap}))
+        print(json.dumps({"ok": True, "triggered": False, "early_eco": False, "ac": True, "bat_pct": cap, "rtd3_fix": rtd3_fix}))
         return
 
     # Boot com bateria muito baixa (<= 12%, vindo da reserva de 5%):
@@ -746,16 +812,22 @@ def _apply_cpu_max_freq(max_khz: int) -> int:
 
 
 def _apply_igpu_dpm(mode: str, abm: int = -1) -> dict:
-    """Controla de fato o DPM da AMD Vega 6 (200MHz / <=700MHz / auto) e ABM do painel."""
-    dpm_p = "/sys/class/drm/card1/device/power_dpm_force_performance_level"
-    sclk_p = "/sys/class/drm/card1/device/pp_dpm_sclk"
+    """Controla de fato o DPM da AMD Vega 6 (200MHz / <=700MHz + mclk/fclk 400MHz / auto) e ABM do painel."""
+    dev = "/sys/class/drm/card1/device"
+    dpm_p = f"{dev}/power_dpm_force_performance_level"
+    sclk_p = f"{dev}/pp_dpm_sclk"
     abm_p = "/sys/class/drm/card1-eDP-1/amdgpu/panel_power_savings"
     if os.path.exists(dpm_p):
         if mode == "low":
             write_sysfs(dpm_p, "low")
         elif mode == "cap700":
+            # Mantem iGPU agil (200-700MHz), mas derruba DDR4 (mclk), Infinity Fabric (fclk) e socclk
+            # de 1600MHz -> 400MHz (economia real medida: -1.1W no pacote/DRAM!)
             write_sysfs(dpm_p, "manual")
             write_sysfs(sclk_p, "0 1")
+            write_sysfs(f"{dev}/pp_dpm_mclk", "2")
+            write_sysfs(f"{dev}/pp_dpm_fclk", "2")
+            write_sysfs(f"{dev}/pp_dpm_socclk", "0")
         elif mode == "high":
             write_sysfs(dpm_p, "high")
         else:
@@ -779,22 +851,26 @@ def _nvidia_rtd3_enabled() -> bool:
 def _apply_gtx_cap(max_mhz: int) -> dict:
     """Controla a GTX 1650 em hardware:
     - Se Runtime D3 (D3cold = 0W) estiver ativo no driver, no ECO desliga Persistence Mode (-pm 0)
-      pra GPU dormir fisicamente em D3cold (0.0W) sem nada segurando /dev/nvidia0!
+      e NAO trava clock nem chama nvidia-smi se ja estiver dormindo, deixando a placa em D3cold (0.0W)!
     - Se RTD3 nao estiver disponivel, usa Persistence Mode ON + -lgc 300,{cap} (ou -rgc)."""
     nvsmi = shutil.which("nvidia-smi")
+    # Remove Funcao 1 fantasma (NVIDIA HDMI Audio 10de:10fa) se reapareceu
+    if os.path.exists("/sys/bus/pci/devices/0000:01:00.1/remove"):
+        write_sysfs("/sys/bus/pci/devices/0000:01:00.1/remove", "1")
     write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
-    write_sysfs("/sys/bus/pci/devices/0000:01:00.1/power/control", "auto")
+    write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
     ok = True
     rtd3 = _nvidia_rtd3_enabled()
     cap = max(300, min(1785, int(max_mhz))) if max_mhz > 0 else 0
 
     if nvsmi:
         if rtd3 and cap == 300:
-            # Em RTD3 + ECO: desativa Persistence Mode e NAO acorda a GPU se ja estiver suspended!
+            # Em RTD3 + ECO: NAO acorda a GPU se ja estiver suspended ou com usage=0!
             rt_st = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
-            if rt_st != "suspended":
+            rt_use = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_usage")
+            if rt_st != "suspended" and rt_use != "0":
                 subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=4)
-                subprocess.run([nvsmi, "-lgc", "300,300"], capture_output=True, text=True, timeout=4)
+                subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
         else:
             pm_q = subprocess.run(
                 [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
@@ -906,6 +982,7 @@ def _enforce_hw_dict(spec: dict) -> dict:
     write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", "1500" if is_eco else "500")
     write_sysfs("/proc/sys/vm/laptop_mode", "5" if is_eco else "0")
     write_sysfs("/sys/module/snd_hda_intel/parameters/power_save", "5" if is_eco else "0")
+    write_sysfs("/sys/module/snd_hda_intel/parameters/power_save_controller", "Y" if is_eco else "N")
 
     # Wi-Fi power_save inteligente: liga no ECO em redes normais (economiza ~1W), mas NUNCA no eduroam (802.1X)
     iw_bin = shutil.which("iw")
