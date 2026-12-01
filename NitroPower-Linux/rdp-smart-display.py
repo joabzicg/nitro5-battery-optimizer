@@ -102,8 +102,14 @@ class _DrmModeRes(ctypes.Structure):
 
 
 _libdrm = ctypes.CDLL("libdrm.so.2")
+_libdrm.drmModeGetResources.argtypes = [ctypes.c_int]
 _libdrm.drmModeGetResources.restype = ctypes.POINTER(_DrmModeRes)
+_libdrm.drmModeFreeResources.argtypes = [ctypes.c_void_p]
+_libdrm.drmModeFreeResources.restype = None
+_libdrm.drmModeGetConnector.argtypes = [ctypes.c_int, ctypes.c_uint32]
 _libdrm.drmModeGetConnector.restype = ctypes.c_void_p
+_libdrm.drmModeFreeConnector.argtypes = [ctypes.c_void_p]
+_libdrm.drmModeFreeConnector.restype = None
 
 
 def probe_drm_card(card: str = HDMI_CARD):
