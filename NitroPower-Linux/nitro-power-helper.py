@@ -22,6 +22,7 @@ EC_IO = "/sys/kernel/debug/ec/ec0/io"
 CHARGER_PID_FILE = "/run/nitro-power-charger.pid"
 CHARGER_STATE_FILE = "/run/nitro-power-charger.json"
 CHARGER_LOG_FILE = "/run/nitro-power-charger.log"
+ASK_SOURCE_FILE = "/run/nitro-power-ask-source"
 BAT_LIMITER_PATH = "/sys/devices/platform/acer-wmi/nitro_sense/battery_limiter"
 RYZENADJ = shutil.which("ryzenadj") or "/usr/local/bin/ryzenadj"
 
@@ -41,7 +42,7 @@ CHARGER_MODES = {
     # mode: (inhibit, ichg_reg, iin_reg, label)
     # Nota: InputCurrent (0x3F) no BQ24780S usa passos de 0x0080 (128): 0x0200=20.5W, 0x0280=25.6W
     "bypass_25w": (True, 0x0000, 0x0200, "BYPASS 0W BAT · Teto AC 20.5W"),
-    "limit_25w": (False, 0x0200, 0x0280, "CARGA LENTA · Teto AC 25.6W"),
+    "limit_25w": (False, 0x0200, 0x0200, "CARGA LENTA · Teto AC 20.5W"),
     "bypass_15w": (True, 0x0000, 0x0180, "BYPASS 0W BAT · Teto AC 15.4W"),
 }
 
@@ -626,6 +627,71 @@ def cmd_set_battery_limiter(on: int):
     print(json.dumps({"ok": ok, "battery_limiter": int(val)}))
 
 
+def cmd_boot_guard(threshold_pct: int = 12):
+    bat_dirs = sorted(glob.glob("/sys/class/power_supply/BAT*"))
+    if not bat_dirs:
+        print(json.dumps({"ok": True, "triggered": False, "reason": "no_battery"}))
+        return
+    cap_s = read_sysfs(os.path.join(bat_dirs[0], "capacity"))
+    cap = int(cap_s) if cap_s.isdigit() else 100
+    if cap > threshold_pct:
+        # Bateria normal: garante que nao ha flag antiga pendente
+        try:
+            if os.path.exists(ASK_SOURCE_FILE):
+                os.remove(ASK_SOURCE_FILE)
+        except OSError:
+            pass
+        print(json.dumps({"ok": True, "triggered": False, "bat_pct": cap}))
+        return
+
+    # Boot com bateria muito baixa (<= 12%, vindo da reserva de 5%):
+    # Arma ECO ULTRA + BYPASS 0W BAT (AC <= 20.5W) por seguranca antes do login!
+    for idx, cpu in enumerate(sorted([int(os.path.basename(p)[3:]) for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*")])):
+        if cpu == 0:
+            continue
+        op = f"/sys/devices/system/cpu/cpu{cpu}/online"
+        if os.path.exists(op):
+            write_sysfs(op, "1" if idx < 8 else "0")
+    write_sysfs("/sys/devices/system/cpu/cpufreq/boost", "0")
+    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+        write_sysfs(p, "powersave")
+    write_sysfs("/sys/module/pcie_aspm/parameters/policy", "powersupersave")
+    _enforce_eco_smu_async()
+
+    if ensure_ec_sys():
+        _stop_charger_keeper()
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "charger-keeper", "bypass_25w"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(16):
+            if _keeper_pid_alive() > 0:
+                break
+            time.sleep(0.05)
+
+    usable = max(0, min(100, int(round((cap - 5) * 100.0 / 95.0))))
+    payload = {"bat_pct": cap, "usable_pct": usable, "armed": "bypass_25w", "ts": time.time()}
+    with open(ASK_SOURCE_FILE, "w", encoding="utf-8") as af:
+        json.dump(payload, af)
+    try:
+        os.chmod(ASK_SOURCE_FILE, 0o644)
+    except OSError:
+        pass
+    print(json.dumps({"ok": True, "triggered": True, **payload}))
+
+
+def cmd_clear_ask_source():
+    try:
+        if os.path.exists(ASK_SOURCE_FILE):
+            os.remove(ASK_SOURCE_FILE)
+    except OSError:
+        pass
+    print(json.dumps({"ok": True}))
+
+
 def cmd_read_rapl():
     pkg = read_sysfs("/sys/class/powercap/intel-rapl:0/energy_uj")
     core = read_sysfs("/sys/class/powercap/intel-rapl:0:0/energy_uj")
@@ -641,6 +707,27 @@ def cmd_read_rapl():
         }))
     else:
         print(json.dumps({"ok": False}))
+
+
+def cmd_set_gtx_eco(enable: int):
+    """Corta clocks da GTX 1650 pro piso absoluto (300MHz) no modo ECO, ou restaura no modo normal."""
+    nvsmi = shutil.which("nvidia-smi")
+    ok = True
+    detail = ""
+    if enable:
+        # Garante PM auto na GTX e no audio HDMI da NVIDIA (nunca faz PCIe unbind — sobe +6W!)
+        write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
+        write_sysfs("/sys/bus/pci/devices/0000:01:00.1/power/control", "auto")
+        if nvsmi:
+            r = subprocess.run([nvsmi, "-lgc", "300,300"], capture_output=True, text=True, timeout=4)
+            ok = r.returncode == 0
+            detail = "locked_300mhz"
+    else:
+        if nvsmi:
+            r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
+            ok = r.returncode == 0
+            detail = "unlocked"
+    print(json.dumps({"ok": ok, "gtx_eco": bool(enable), "detail": detail}))
 
 
 def main():
@@ -660,6 +747,11 @@ def main():
         cmd_charger_keeper(sys.argv[2])
     elif cmd == "set-battery-limiter" and len(sys.argv) >= 3:
         cmd_set_battery_limiter(int(sys.argv[2]))
+    elif cmd == "boot-guard":
+        th = int(sys.argv[2]) if len(sys.argv) >= 3 else 12
+        cmd_boot_guard(th)
+    elif cmd == "clear-ask-source":
+        cmd_clear_ask_source()
     elif cmd == "apply-smu" and len(sys.argv) >= 8:
         cmd_apply_smu(*[int(x) for x in sys.argv[2:8]])
     elif cmd == "set-cores" and len(sys.argv) >= 3:
@@ -672,6 +764,8 @@ def main():
         cmd_set_aspm(sys.argv[2])
     elif cmd == "set-platform" and len(sys.argv) >= 5:
         cmd_set_platform(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+    elif cmd == "set-gtx-eco" and len(sys.argv) >= 3:
+        cmd_set_gtx_eco(int(sys.argv[2]))
     elif cmd == "set-brightness" and len(sys.argv) >= 3:
         cmd_set_brightness(int(sys.argv[2]))
     elif cmd == "set-fans" and len(sys.argv) >= 3:

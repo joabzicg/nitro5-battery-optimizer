@@ -480,9 +480,9 @@ class LinuxHw:
         return self._last_smu
 
     def read_charger_fast(self) -> dict:
-        """Le estado do charger-keeper via /var/run sem chamar sudo nem tocar no EC SMBus."""
-        st_path = "/var/run/nitro-power-charger.state"
-        pid_path = "/var/run/nitro-power-charger.pid"
+        """Le estado do charger-keeper via /run sem chamar sudo nem tocar no EC SMBus."""
+        st_path = "/run/nitro-power-charger.json"
+        pid_path = "/run/nitro-power-charger.pid"
         alive = False
         try:
             pid_s = read_file(pid_path, "")
@@ -544,6 +544,41 @@ class LinuxHw:
         run_helper("set-epp", p.epp)
         run_helper("set-aspm", p.aspm)
         run_helper("set-platform", 1 if p.nvme_eco else 0, 1 if p.wifi_eco else 0, 1 if p.usb_eco else 0)
+
+        # PRIORIDADE MAXIMA NO ECO: corta GTX 1650 (trava 300MHz + para Sunshine/NVENC + despluga HDMI-1)
+        sunshine_flag = os.path.join(STATE_DIR, "sunshine-paused-by-eco")
+        if p.key in ("eco_ultra", "eco_agil"):
+            try:
+                is_sun = subprocess.run(
+                    ["systemctl", "--user", "is-active", "app-dev.lizardbyte.app.Sunshine.service"],
+                    capture_output=True, text=True, timeout=2,
+                ).stdout.strip() == "active"
+                hdmi_on = read_file("/sys/class/drm/card2-HDMI-A-1/status", "") == "connected"
+                if hdmi_on and os.path.exists("/usr/local/bin/sunshine-rdp-display"):
+                    subprocess.run(["/usr/local/bin/sunshine-rdp-display", "stop"], capture_output=True, timeout=5)
+                if is_sun:
+                    subprocess.run(
+                        ["systemctl", "--user", "stop", "app-dev.lizardbyte.app.Sunshine.service"],
+                        capture_output=True, timeout=5,
+                    )
+                    os.makedirs(STATE_DIR, exist_ok=True)
+                    with open(sunshine_flag, "w", encoding="utf-8") as sf:
+                        sf.write("1")
+            except Exception:
+                pass
+            run_helper("set-gtx-eco", 1)
+        else:
+            run_helper("set-gtx-eco", 0)
+            if os.path.exists(sunshine_flag):
+                try:
+                    os.remove(sunshine_flag)
+                    subprocess.run(
+                        ["systemctl", "--user", "start", "app-dev.lizardbyte.app.Sunshine.service"],
+                        capture_output=True, timeout=5,
+                    )
+                except Exception:
+                    pass
+
         if apply_brightness:
             run_helper("set-brightness", p.brightness)
         if shutil.which("powerprofilesctl"):
