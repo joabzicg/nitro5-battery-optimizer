@@ -89,8 +89,8 @@ class Preset:
 
 
 PRESETS: List[Preset] = [
-    Preset("eco_ultra", "ECO ULTRA", "8W · 1.4GHz · GTX300", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, False, True, "power-saver", 1400000, "low", 4, 300),
-    Preset("eco_agil", "ECO AGIL", "9W · 1.7GHz · GTX300", 9, 10, 72, 24, 32, True, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver", 1700000, "cap700", 3, 300),
+    Preset("eco_ultra", "ECO ULTRA", "7W · 1.4GHz · GTX300", 7, 8, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, False, True, "power-saver", 1400000, "low", 4, 300),
+    Preset("eco_agil", "ECO AGIL", "9W · 1.7GHz · GTX300", 9, 9, 72, 24, 32, True, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver", 1700000, "cap700", 3, 300),
     Preset("equilibrado", "EQUILIBRADO", "25W · 3GHz · GTX1200", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced", 3000000, "auto", 1, 1200),
     Preset("desempenho", "DESEMPENHO", "55W · 6c · GTX FULL", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
     Preset("monstro", "MONSTRO", "60W · 95C · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
@@ -844,6 +844,9 @@ class NitroPowerWindow(QMainWindow):
         self.chg_btns = {}
         self.btn_bat80 = None
         self._ask_dialog_open = False
+        self._win_bat: List[float] = []
+        self._win_apu: List[float] = []
+        self._win_gtx: List[float] = []
 
         self.setWindowTitle("Nitro Power Linux  —  Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)")
         if os.path.exists(ICON_PATH):
@@ -1637,15 +1640,15 @@ class NitroPowerWindow(QMainWindow):
             self.m_watts.setStyleSheet(f"color: {t_col}; font-family: Monospace; font-size: 21px; font-weight: bold;")
             self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Sweet spot OK' if bat['watts'] <= 15.5 else 'Acima 15W'}")
 
-        if smu.get("available") and smu["fast_value"] >= 0:
+        if rapl.get("ok") and rapl["pkg_w"] >= 0:
+            apu_w = rapl["pkg_w"]
+            apu_src = f"Teto {int(smu['stapm_limit'])}W (RAPL+SMU)" if (smu.get("available") and smu["stapm_limit"] > 0) else "RAPL real"
+        elif smu.get("available") and smu["fast_value"] >= 0:
             apu_w = smu["fast_value"]
             apu_src = f"Teto {int(smu['stapm_limit'])}W (SMU)" if smu["stapm_limit"] > 0 else "SMU"
         elif smu.get("available") and smu["stapm_value"] >= 0:
             apu_w = smu["stapm_value"]
             apu_src = f"Teto {int(smu['stapm_limit'])}W (SMU)"
-        elif rapl.get("ok") and rapl["pkg_w"] >= 0:
-            apu_w = rapl["pkg_w"]
-            apu_src = "RAPL real"
         else:
             apu_w = -1.0
             apu_src = "Sem sensor"
@@ -1694,12 +1697,22 @@ class NitroPowerWindow(QMainWindow):
         items.append((gtx_lbl, gtx_w, SIG_RED if gtx_busy else SIG_GREEN))
 
         if not bat["ac"] and bat["watts"] > 0.5:
-            measured_sub = (apu_plot if apu_w >= 0 else 0.0) + gtx_w
-            rest_w = max(0.0, bat["watts"] - measured_sub)
-            items.append((f"Resto (Tela {br}% {hz}Hz + Placa/SSD/WiFi)", rest_w, SIG_CYAN))
+            # BAT1 atualiza em janela de ~5s no EC; media movel de 5s sincroniza APU+GTX com BAT1
+            # (100% sensores reais, elimina picos fantasmas no Resto causados por defasagem de 5s!)
+            self._win_bat.append(bat["watts"])
+            self._win_apu.append(apu_plot if apu_w >= 0 else 0.0)
+            self._win_gtx.append(gtx_w)
+            if len(self._win_bat) > 5:
+                self._win_bat.pop(0); self._win_apu.pop(0); self._win_gtx.pop(0)
+            avg_bat = sum(self._win_bat) / len(self._win_bat)
+            avg_apu = sum(self._win_apu) / len(self._win_apu)
+            avg_gtx = sum(self._win_gtx) / len(self._win_gtx)
+            rest_w = max(0.0, avg_bat - avg_apu - avg_gtx)
+            items.append((f"Resto (Tela {br}% {hz}Hz + Placa/2xSSD/WiFi)", rest_w, SIG_CYAN))
             total_w = bat["watts"]
             tot_lbl = f"CONSUMO REAL (BAT1)  ·  TOTAL {total_w:.2f}W"
         else:
+            self._win_bat.clear(); self._win_apu.clear(); self._win_gtx.clear()
             total_w = sum(x[1] for x in items)
             tot_lbl = f"SENSORES REAIS (APU+GTX)  ·  {total_w:.2f}W"
 

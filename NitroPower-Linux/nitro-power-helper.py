@@ -638,13 +638,13 @@ BOOT_ECO_ULTRA_SPEC = {
     "cores": 4, "boost": False, "epp": "power", "cpu_max_khz": 1400000,
     "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
     "igpu_dpm": "low", "abm": 4, "gtx_cap_mhz": 300,
-    "stapm_w": 8, "fast_w": 9, "tctl_c": 68, "tdc_a": 22, "edc_a": 30, "power_saving": True,
+    "stapm_w": 7, "fast_w": 8, "tctl_c": 68, "tdc_a": 22, "edc_a": 30, "power_saving": True,
 }
 BOOT_ECO_AGIL_SPEC = {
     "cores": 4, "boost": False, "epp": "balance_power", "cpu_max_khz": 1700000,
     "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
     "igpu_dpm": "cap700", "abm": 3, "gtx_cap_mhz": 300,
-    "stapm_w": 9, "fast_w": 10, "tctl_c": 72, "tdc_a": 24, "edc_a": 32, "power_saving": True,
+    "stapm_w": 9, "fast_w": 9, "tctl_c": 72, "tdc_a": 24, "edc_a": 32, "power_saving": True,
 }
 
 
