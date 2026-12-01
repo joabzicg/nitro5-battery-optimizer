@@ -837,19 +837,57 @@ def cmd_enforce_hw(spec_json: str):
         write_sysfs(p, epp)
     actual_max_khz = _apply_cpu_max_freq(int(spec.get("cpu_max_khz", 3000000)))
 
-    # 3) ASPM + Plataforma (NVMe / Wi-Fi / USB sem tocar em HID mouse!)
+    # 3) ASPM + PCIe Runtime PM REAL (ambos NVMe, Ethernet Killer E2600, xHCI, ACP, Data Fabric)
+    #    + tunables de kernel (nmi_watchdog, dirty_writeback, laptop_mode) + audio/Wi-Fi inteligente
     aspm = str(spec.get("aspm", "powersave"))
     if aspm in ("default", "performance", "powersave", "powersupersave"):
         write_sysfs("/sys/module/pcie_aspm/parameters/policy", aspm)
     nvme_eco = bool(spec.get("nvme_eco", False))
     usb_eco = bool(spec.get("usb_eco", False))
-    for p in glob.glob("/sys/class/nvme/nvme*/power/control"):
-        write_sysfs(p, "auto" if nvme_eco else "on")
+    is_eco = bool(spec.get("power_saving", False)) or nvme_eco
+
+    # Corrige bug antigo (/sys/class/nvme/... nao existia!): aplica direto em /sys/bus/pci/devices/*/power/control
+    pci_ctrl = "auto" if is_eco else "on"
+    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        bdf = os.path.basename(d)
+        if bdf == "0000:06:00.0":  # nunca suspende amdgpu principal
+            continue
+        if bdf in ("0000:01:00.0", "0000:01:00.1"):
+            write_sysfs(os.path.join(d, "power/control"), "auto")
+            continue
+        write_sysfs(os.path.join(d, "power/control"), pci_ctrl)
+
+    # USB Runtime PM (pula sempre dispositivos HID classe 03 p/ mouse 1000Hz nunca enganchar!)
     usb_ctrl = "auto" if usb_eco else "on"
     for p in glob.glob("/sys/bus/usb/devices/*/power/control"):
         dev_dir = os.path.dirname(os.path.dirname(p))
         is_hid = any(read_sysfs(cp) == "03" for cp in glob.glob(os.path.join(dev_dir, "*:*/bInterfaceClass")))
         write_sysfs(p, "on" if is_hid else usb_ctrl)
+
+    # Kernel power tunables: NMI watchdog, VM dirty writeback (evita acordar 2 NVMe a cada 5s) e audio power_save
+    write_sysfs("/proc/sys/kernel/nmi_watchdog", "0" if is_eco else "1")
+    write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", "1500" if is_eco else "500")
+    write_sysfs("/proc/sys/vm/laptop_mode", "5" if is_eco else "0")
+    write_sysfs("/sys/module/snd_hda_intel/parameters/power_save", "5" if is_eco else "0")
+
+    # Wi-Fi power_save inteligente: liga no ECO em redes normais (economiza ~1W), mas NUNCA no eduroam (802.1X)
+    iw_bin = shutil.which("iw")
+    if iw_bin:
+        ssid = ""
+        nm = shutil.which("nmcli")
+        if nm:
+            try:
+                r = subprocess.run([nm, "-t", "-f", "active,ssid", "dev", "wifi"], capture_output=True, text=True, timeout=2)
+                for ln in (r.stdout or "").splitlines():
+                    if ln.startswith(("yes:", "sim:")):
+                        ssid = ln.split(":", 1)[1].strip()
+                        break
+            except Exception:
+                pass
+        wifi_ps = "on" if (is_eco and ssid.lower() != "eduroam") else "off"
+        for iface in ("wlp5s0", "wlan0"):
+            if os.path.exists(f"/sys/class/net/{iface}"):
+                subprocess.run([iw_bin, "dev", iface, "set", "power_save", wifi_ps], capture_output=True, timeout=2)
 
     # 4) AMD Vega 6 iGPU DPM + ABM
     igpu = _apply_igpu_dpm(str(spec.get("igpu_dpm", "auto")), int(spec.get("abm", -1)))
