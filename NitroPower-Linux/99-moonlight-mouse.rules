@@ -1,0 +1,2 @@
+# Stable path for Sunshine's relative Moonlight mouse, grabbed by win11-mouse-epp-moonlight.service
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="libvirtualhid Mouse", SYMLINK+="input/moonlight-mouse"

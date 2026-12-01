@@ -89,7 +89,7 @@ static double win11_epp_gain(double counts_per_sec, double display_dpi, double s
     return (y / x) * scale;
 }
 
-static int create_uinput_mouse(void) {
+static int create_uinput_mouse(const char *name) {
     int ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (ufd < 0) {
         perror("open /dev/uinput");
@@ -116,7 +116,7 @@ static int create_uinput_mouse(void) {
     usetup.id.vendor = 0x1234;
     usetup.id.product = 0x5678;
     usetup.id.version = 1;
-    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "Win11 EPP Mouse (AJAZZ NJ08)");
+    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "%s", name);
 
     if (ioctl(ufd, UI_DEV_SETUP, &usetup) < 0 || ioctl(ufd, UI_DEV_CREATE) < 0) {
         perror("uinput setup/create");
@@ -152,6 +152,9 @@ int main(int argc, char **argv) {
     double display_dpi = 120.0; /* 125% scaling on 15.6" 1080p Nitro 5 in Windows 11 */
     double sens_mult = 1.0;     /* MouseSensitivity=10 (6/11) */
     double tau_sec = 0.008;     /* 8ms smoothing window for clean 1000Hz velocity */
+    /* Output device name; the Moonlight instance keeps "libvirtualhid Mouse" in it so
+       rdp-input-watcher still treats its movement as remote (host PC) input */
+    const char *out_name = "Win11 EPP Mouse (AJAZZ NJ08)";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--pattern") == 0 && i + 1 < argc) {
@@ -162,13 +165,15 @@ int main(int argc, char **argv) {
             sens_mult = atof(argv[++i]);
         } else if (strcmp(argv[i], "--tau-ms") == 0 && i + 1 < argc) {
             tau_sec = atof(argv[++i]) * 1e-3;
+        } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+            out_name = argv[++i];
         }
     }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    int ufd = create_uinput_mouse();
+    int ufd = create_uinput_mouse(out_name);
     if (ufd < 0)
         return 1;
 
