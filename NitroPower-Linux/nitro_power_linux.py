@@ -1375,17 +1375,21 @@ class NitroPowerWindow(QMainWindow):
                             if abs(float(smu["stapm_limit"]) - float(p.stapm_w)) >= 2.0:
                                 drift.append(f"smu_stapm:{smu['stapm_limit']:.0f}!={p.stapm_w}")
                         if not drift and p.gtx_cap_mhz > 0 and shutil.which("nvidia-smi"):
-                            r = subprocess.run(
-                                ["nvidia-smi", "--query-gpu=persistence_mode,clocks.gr", "--format=csv,noheader,nounits"],
-                                capture_output=True, text=True, timeout=3,
-                            )
-                            if r.returncode == 0 and r.stdout.strip():
-                                parts = [x.strip() for x in r.stdout.strip().split(",")]
-                                if len(parts) >= 2:
-                                    if "Enabled" not in parts[0]:
-                                        drift.append("gtx_pm:off")
-                                    elif parts[1].isdigit() and int(parts[1]) > p.gtx_cap_mhz + 30:
-                                        drift.append(f"gtx_clk:{parts[1]}>{p.gtx_cap_mhz}")
+                            # NUNCA acorda a GTX se ela ja estiver dormindo em D3cold (suspended) ou com RTD3 ativo!
+                            rt_st = read_file("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status", "active")
+                            rtd3_on = "Enabled" in read_file("/proc/driver/nvidia/gpus/0000:01:00.0/power", "")
+                            if rt_st != "suspended" and not rtd3_on:
+                                r = subprocess.run(
+                                    ["nvidia-smi", "--query-gpu=persistence_mode,clocks.gr", "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=3,
+                                )
+                                if r.returncode == 0 and r.stdout.strip():
+                                    parts = [x.strip() for x in r.stdout.strip().split(",")]
+                                    if len(parts) >= 2:
+                                        if "Enabled" not in parts[0]:
+                                            drift.append("gtx_pm:off")
+                                        elif parts[1].isdigit() and int(parts[1]) > p.gtx_cap_mhz + 30:
+                                            drift.append(f"gtx_clk:{parts[1]}>{p.gtx_cap_mhz}")
 
                     if drift:
                         run_helper("enforce-hw", json.dumps(self.hw.preset_hw_spec(p)))

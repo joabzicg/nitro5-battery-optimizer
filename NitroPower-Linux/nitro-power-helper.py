@@ -748,38 +748,56 @@ def _apply_igpu_dpm(mode: str, abm: int = -1) -> dict:
     }
 
 
+def _nvidia_rtd3_enabled() -> bool:
+    for p in glob.glob("/proc/driver/nvidia/gpus/*/power"):
+        txt = read_sysfs(p)
+        if "Runtime D3 status:" in txt and "Enabled" in txt:
+            return True
+    return False
+
+
 def _apply_gtx_cap(max_mhz: int) -> dict:
-    """Trava clock real de hardware da GTX 1650 com Persistence Mode ON (nunca reseta sozinho!).
-    max_mhz == 0 -> destrava full (1785 MHz); max_mhz > 0 -> trava em [300, max_mhz] MHz."""
+    """Controla a GTX 1650 em hardware:
+    - Se Runtime D3 (D3cold = 0W) estiver ativo no driver, no ECO desliga Persistence Mode (-pm 0)
+      pra GPU dormir fisicamente em D3cold (0.0W) sem nada segurando /dev/nvidia0!
+    - Se RTD3 nao estiver disponivel, usa Persistence Mode ON + -lgc 300,{cap} (ou -rgc)."""
     nvsmi = shutil.which("nvidia-smi")
     write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
     write_sysfs("/sys/bus/pci/devices/0000:01:00.1/power/control", "auto")
     ok = True
+    rtd3 = _nvidia_rtd3_enabled()
+    cap = max(300, min(1785, int(max_mhz))) if max_mhz > 0 else 0
+
     if nvsmi:
-        # Persistence Mode ON garante que o driver NVIDIA NAO apague o -lgc quando o ultimo cliente fecha!
-        pm_q = subprocess.run(
-            [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=4,
-        )
-        if "Enabled" not in (pm_q.stdout or ""):
-            subprocess.run([nvsmi, "-pm", "1"], capture_output=True, text=True, timeout=5)
-        if max_mhz > 0:
-            cap = max(300, min(1785, int(max_mhz)))
-            r = subprocess.run([nvsmi, "-lgc", f"300,{cap}"], capture_output=True, text=True, timeout=4)
-            ok = r.returncode == 0
+        if rtd3 and cap == 300:
+            # Em RTD3 + ECO: desativa Persistence Mode e NAO acorda a GPU se ja estiver suspended!
+            rt_st = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
+            if rt_st != "suspended":
+                subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=4)
+                subprocess.run([nvsmi, "-lgc", "300,300"], capture_output=True, text=True, timeout=4)
         else:
-            cap = 0
-            r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
-            ok = r.returncode == 0
+            pm_q = subprocess.run(
+                [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=4,
+            )
+            if not rtd3 and "Enabled" not in (pm_q.stdout or ""):
+                subprocess.run([nvsmi, "-pm", "1"], capture_output=True, text=True, timeout=5)
+            elif rtd3 and "Enabled" in (pm_q.stdout or ""):
+                subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=4)
+            if cap > 0:
+                r = subprocess.run([nvsmi, "-lgc", f"300,{cap}"], capture_output=True, text=True, timeout=4)
+                ok = r.returncode == 0
+            else:
+                r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
+                ok = r.returncode == 0
     else:
-        cap = 0
         ok = False
     try:
         with open(GTX_LOCK_STATE_FILE, "w", encoding="utf-8") as f:
             f.write(str(cap))
     except OSError:
         pass
-    return {"ok": ok, "gtx_cap_mhz": cap}
+    return {"ok": ok, "gtx_cap_mhz": cap, "rtd3": rtd3}
 
 
 def cmd_set_gtx_eco(enable: int):
