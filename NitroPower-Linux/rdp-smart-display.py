@@ -214,6 +214,38 @@ K_A, K_E, K_I, K_O, K_U, K_C = 30, 18, 23, 24, 22, 46
 VOWELS = {K_A, K_E, K_I, K_O, K_U}
 
 
+EVIOCGRAB = 0x40044590
+UI_SET_EVBIT, UI_SET_KEYBIT = 0x40045564, 0x40045565
+UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = 0x405C5503, 0x5501, 0x5502
+EV_SYN, EV_KEY = 0, 1
+FAKE_CTRL_WINDOW = 0.05  # Windows sends the AltGr fake LCtrl right before RAlt
+
+
+class UInputKeyboard:
+    """Plain uinput keyboard used to re-emit the grabbed Moonlight keyboard."""
+
+    def __init__(self, name: str):
+        import fcntl
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_SYN)
+        for code in range(1, 768):
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
+        setup = struct.pack("HHHH80sI", 0x03, 0x1209, 0x0102, 1, name.encode()[:79], 0)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+
+    def key(self, code: int, value: int):
+        os.write(self.fd, struct.pack("qqHHi", 0, 0, EV_KEY, code, value) + struct.pack("qqHHi", 0, 0, EV_SYN, 0, 0))
+
+    def close(self):
+        import fcntl
+        try:
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+        finally:
+            os.close(self.fd)
+
+
 class HostKeyboardDetector(threading.Thread):
     """Guesses the Moonlight host's keyboard layout (ABNT2 `br` vs US-International `us+intl`).
 
@@ -222,6 +254,11 @@ class HostKeyboardDetector(threading.Thread):
       - ABNT2: `´`+vowel (LEFTBRACE), `ç`+vowel / `ç`+`~` (SEMICOLON), the ISO/ABNT-only keys (102ND / RO),
         AltGr+Q/W/E (`/ ? °`)
       - US-Intl: `'`+c (ç), `'`+e/i/u (é í ú), `~`+a/o (Shift+GRAVE -> ã õ)
+
+    It also grabs the Moonlight keyboard and re-emits it as "libvirtualhid Keyboard (AltGr fix)":
+    Windows turns AltGr into a fake LCtrl + RAlt and Moonlight forwards both, so AltGr+W reached
+    Ubuntu as Ctrl+? and typed nothing. A LCtrl press followed by RAlt within 50 ms is dropped;
+    a real Ctrl is only delayed by those 50 ms.
     """
 
     MARGIN = 4
@@ -239,6 +276,9 @@ class HostKeyboardDetector(threading.Thread):
         self.ralt = False
         self.altgr_logged = False
         self.fds = {}  # path -> fd
+        self.proxies = {}  # fd -> UInputKeyboard
+        self.ctrl_pending = {}  # fd -> ts of a held-back LCtrl press
+        self.ctrl_fake = set()  # fds whose current LCtrl press was AltGr's fake one
 
     @staticmethod
     def load() -> str:
@@ -263,12 +303,63 @@ class HostKeyboardDetector(threading.Thread):
                 found.add(f"/dev/input/{ev}")
         for path in list(self.fds):
             if path not in found:
-                os.close(self.fds.pop(path))
+                self._drop(path)
         for path in found - set(self.fds):
+            import fcntl
             try:
-                self.fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             except OSError as e:
                 log(f"host keyboard open({path}) err: {e}")
+                continue
+            try:
+                self.proxies[fd] = UInputKeyboard(HOST_KBD_NAME + " (AltGr fix)")
+                fcntl.ioctl(fd, EVIOCGRAB, 1)
+                log(f"Host keyboard {path} grabbed -> AltGr fix proxy")
+            except OSError as e:
+                log(f"host keyboard proxy err ({e}); reading without AltGr fix")
+                if fd in self.proxies:
+                    self.proxies.pop(fd).close()
+            self.fds[path] = fd
+
+    def _drop(self, path: str):
+        fd = self.fds.pop(path)
+        self.ctrl_pending.pop(fd, None)
+        self.ctrl_fake.discard(fd)
+        if fd in self.proxies:
+            self.proxies.pop(fd).close()
+        os.close(fd)
+
+    def _emit(self, fd: int, code: int, value: int):
+        if fd in self.proxies:
+            self.proxies[fd].key(code, value)
+        if self.enabled:
+            self._key(code, value)
+
+    def _flush_ctrl(self, fd: int):
+        if self.ctrl_pending.pop(fd, None) is not None:
+            self._emit(fd, K_LCTRL, 1)
+
+    def _filter(self, fd: int, code: int, value: int):
+        """Drops the fake LCtrl that Windows glues to AltGr, forwards everything else."""
+        if fd not in self.proxies:
+            self._emit(fd, code, value)
+            return
+        if code == K_LCTRL:
+            if value == 1 and fd not in self.ctrl_fake:
+                self.ctrl_pending[fd] = time.monotonic()
+            elif value == 2 and (fd in self.ctrl_pending or fd in self.ctrl_fake):
+                pass
+            elif value == 0 and fd in self.ctrl_fake:
+                self.ctrl_fake.discard(fd)
+            else:
+                self._flush_ctrl(fd)
+                self._emit(fd, code, value)
+            return
+        if code == K_RALT and value == 1 and self.ctrl_pending.pop(fd, None) is not None:
+            self.ctrl_fake.add(fd)
+        else:
+            self._flush_ctrl(fd)
+        self._emit(fd, code, value)
 
     def _vote(self, layout: str, weight: int, why: str):
         self.score[layout] += weight
@@ -335,8 +426,9 @@ class HostKeyboardDetector(threading.Thread):
             if not self.fds:
                 time.sleep(0.5)
                 continue
+            timeout = FAKE_CTRL_WINDOW if self.ctrl_pending else 1.0
             try:
-                ready, _, _ = select.select(list(self.fds.values()), [], [], 1.0)
+                ready, _, _ = select.select(list(self.fds.values()), [], [], timeout)
             except (OSError, ValueError):
                 last_scan = 0.0
                 continue
@@ -348,12 +440,14 @@ class HostKeyboardDetector(threading.Thread):
                 except OSError:
                     last_scan = 0.0
                     continue
-                if not self.enabled:
-                    continue
                 for off in range(0, len(data) - 23, 24):
                     _, _, etype, code, value = struct.unpack_from("qqHHi", data, off)
-                    if etype == 1:  # EV_KEY
-                        self._key(code, value)
+                    if etype == EV_KEY:
+                        self._filter(fd, code, value)
+            now = time.monotonic()
+            for fd, ts in list(self.ctrl_pending.items()):
+                if now - ts >= FAKE_CTRL_WINDOW:
+                    self._flush_ctrl(fd)
 
 
 class SmartDisplayDaemon:
