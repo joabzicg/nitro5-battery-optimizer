@@ -78,8 +78,8 @@ class Preset:
 
 
 PRESETS: List[Preset] = [
-    Preset("eco_ultra", "ECO ULTRA", "8W · 4c · 60Hz", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, True, True, "power-saver"),
-    Preset("eco_agil", "ECO AGIL", "9W · 4c · 60Hz", 9, 10, 72, 24, 32, False, 60, 20, 4, False, "balance_power", "powersupersave", True, True, True, "power-saver"),
+    Preset("eco_ultra", "ECO ULTRA", "8W · 4c · 60Hz", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, False, True, "power-saver"),
+    Preset("eco_agil", "ECO AGIL", "9W · 4c · 60Hz", 9, 10, 72, 24, 32, False, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver"),
     Preset("equilibrado", "EQUILIBRADO", "25W · 6c · 60Hz", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced"),
     Preset("desempenho", "DESEMPENHO", "55W · 6c · 144Hz", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
     Preset("monstro", "MONSTRO", "60W · 95C · 144Hz", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
