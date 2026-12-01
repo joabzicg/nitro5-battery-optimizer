@@ -27,7 +27,7 @@ from PyQt6.QtGui import (
     QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QAction
 )
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu,
+    QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMenu,
     QPushButton, QScrollArea, QSizePolicy, QSlider, QSystemTrayIcon, QVBoxLayout, QWidget
 )
 
@@ -36,6 +36,12 @@ ICON_PATH = "/opt/nitro-power/nitro-power.svg"
 STATE_DIR = os.path.expanduser("~/.local/share/nitro-power")
 MODE_FILE = os.path.join(STATE_DIR, "manual-mode.txt")
 PAUSED_FILE = os.path.join(STATE_DIR, "detect-paused.txt")
+ASK_SOURCE_FILE = "/run/nitro-power-ask-source"
+RESERVE_PCT = 5
+
+
+def rescale_pct(raw_pct: int) -> int:
+    return max(0, min(100, int(round((raw_pct - RESERVE_PCT) * 100.0 / (100 - RESERVE_PCT)))))
 
 # Paleta identica ao Nitro Power Windows (Matte Carbon + Nitro Orange)
 BG_CHASSIS = "#111113"
@@ -183,12 +189,13 @@ class LinuxHw:
         if self._ac_dir:
             ac = read_file(os.path.join(self._ac_dir, "online")) == "1"
         if not self._bat_dir:
-            return {"ac": ac, "charging": False, "watts": 0.0, "pct": 100, "volt": 0.0, "rem_wh": 0.0, "full_wh": 60.8, "hours": 0.0}
+            return {"ac": ac, "charging": False, "watts": 0.0, "pct": 100, "raw_pct": 100, "volt": 0.0, "rem_wh": 0.0, "usable_wh": 0.0, "full_wh": 60.8, "hours": 0.0}
         status = read_file(os.path.join(self._bat_dir, "status"))
         charging = status == "Charging"
         if status in ("Charging", "Full", "Not charging") and not self._ac_dir:
             ac = True
-        pct = int(read_file(os.path.join(self._bat_dir, "capacity"), "0") or 0)
+        raw_pct = int(read_file(os.path.join(self._bat_dir, "capacity"), "0") or 0)
+        pct = rescale_pct(raw_pct)
         volt_uv = int(read_file(os.path.join(self._bat_dir, "voltage_now"), "0") or 0)
         volt = volt_uv / 1e6
         p_uw = read_file(os.path.join(self._bat_dir, "power_now"))
@@ -209,8 +216,9 @@ class LinuxHw:
         else:
             rem_wh = e_now / 1e6
             full_wh = e_full / 1e6
-        hours = (rem_wh / watts) if (not ac and watts > 0.5) else 0.0
-        return {"ac": ac, "charging": charging, "watts": watts, "pct": pct, "volt": volt, "rem_wh": rem_wh, "full_wh": full_wh, "hours": hours}
+        usable_wh = max(0.0, rem_wh - (full_wh * RESERVE_PCT / 100.0))
+        hours = (usable_wh / watts) if (not ac and watts > 0.5) else 0.0
+        return {"ac": ac, "charging": charging, "watts": watts, "pct": pct, "raw_pct": raw_pct, "volt": volt, "rem_wh": rem_wh, "usable_wh": usable_wh, "full_wh": full_wh, "hours": hours}
 
     def read_gtx(self) -> dict:
         if not self._gtx_pci:
@@ -410,6 +418,20 @@ class LinuxHw:
                             best = min(candidates, key=lambda m: abs(float(m[3]) - float(hz)))
                             target_mode_id = best[0]
                 if builtin_conn and target_mode_id:
+                    # NUNCA mexer no ApplyMonitorsConfig se eDP-1 estiver desligado (Moonlight/HDMI-1)
+                    # ou espelhado com outro monitor (trocar só o Hz do eDP-1 no espelho derruba o eDP-1!)
+                    edp_active = False
+                    edp_mirrored = False
+                    for _lx, _ly, _sc, _tr, _pr, mon_list, _lp in logical_monitors:
+                        conns = [mi[0] for mi in mon_list]
+                        if builtin_conn in conns:
+                            edp_active = True
+                            if len(conns) > 1:
+                                edp_mirrored = True
+                    if not edp_active or edp_mirrored:
+                        return False
+                    if current_modes.get(builtin_conn) == target_mode_id:
+                        return True
                     new_logical = []
                     for lx, ly, scale, transform, primary, mon_list, _lprops in logical_monitors:
                         cfg_mons = []
@@ -457,9 +479,43 @@ class LinuxHw:
                 self._last_smu = res
         return self._last_smu
 
+    def read_charger_fast(self) -> dict:
+        """Le estado do charger-keeper via /var/run sem chamar sudo nem tocar no EC SMBus."""
+        st_path = "/var/run/nitro-power-charger.state"
+        pid_path = "/var/run/nitro-power-charger.pid"
+        alive = False
+        try:
+            pid_s = read_file(pid_path, "")
+            if pid_s.isdigit():
+                cmd = read_file(f"/proc/{pid_s}/cmdline", "")
+                alive = "charger-keeper" in cmd
+        except Exception:
+            alive = False
+        if alive and os.path.exists(st_path):
+            try:
+                data = json.loads(read_file(st_path, "{}"))
+                if isinstance(data, dict) and data.get("mode"):
+                    out = dict(self._last_chg)
+                    out.update(data)
+                    out["keeper_alive"] = True
+                    return out
+            except Exception:
+                pass
+        return {
+            "ok": self._last_chg.get("ok", False),
+            "mode": "off",
+            "label": "NORMAL (135W)",
+            "keeper_alive": False,
+            "inhibit": False,
+            "ichg_ma": 2624,
+            "ac_limit_w": 133.1,
+            "bat_live_w": 0.0,
+            "battery_limiter": self._last_chg.get("battery_limiter", -1),
+        }
+
     def read_charger(self, force: bool = False) -> dict:
         now = time.monotonic()
-        if force or (now - self._last_chg_ts >= 2.0):
+        if force or (now - self._last_chg_ts >= 3.0):
             self._last_chg_ts = now
             res = run_helper("read-charger")
             if isinstance(res, dict) and ("mode" in res or "ok" in res):
@@ -676,6 +732,56 @@ class Signals(QObject):
     resumed = pyqtSignal()
 
 
+class SourceChoiceDialog(QDialog):
+    def __init__(self, raw_pct: int, usable_pct: int, parent=None):
+        super().__init__(parent)
+        self.choice = None
+        self.setWindowTitle("Nitro Power — Escolher Fonte de Energia")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setFixedWidth(480)
+        self.setStyleSheet(f"""
+            QDialog {{ background: {BG_CHASSIS}; color: {TXT_PRIMARY}; font-family: 'Ubuntu', 'Segoe UI', sans-serif; border: 1px solid {ACCENT_ORANGE}; }}
+            QLabel {{ background: transparent; color: {TXT_PRIMARY}; }}
+            QPushButton {{ background: {BG_PLATE}; color: {TXT_PRIMARY}; border: 1px solid {BORDER_LINE}; border-radius: 6px; padding: 12px 14px; font-weight: bold; text-align: left; font-size: 13px; }}
+            QPushButton:hover {{ background: #22222A; }}
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hdr = QLabel("QUAL FONTE VOCE VAI USAR AGORA?")
+        hdr.setStyleSheet(f"color: {ACCENT_ORANGE}; font-family: Monospace; font-size: 15px; font-weight: bold;")
+        lay.addWidget(hdr)
+
+        info = QLabel(
+            f"Bateria atual: {usable_pct}% util ({raw_pct}% real · reserva de {RESERVE_PCT}%).\n"
+            "O CI BQ24780S ja esta pre-armado em BYPASS 0W (AC <= 20.5W) por seguranca — "
+            "pode plugar a Power Bank tranquilo ou liberar a fonte 135W abaixo:"
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet(f"color: {TXT_MUTED}; font-size: 12px;")
+        lay.addWidget(info)
+
+        b_bp = QPushButton("POWER BANK 30W · BYPASS 0W BAT\nMantem 0W na bateria · AC <= 20.5W · Modo ECO ULTRA")
+        b_bp.setStyleSheet(f"QPushButton {{ background: #12241A; border: 1px solid {SIG_GREEN}; color: {TXT_PRIMARY}; padding: 12px; border-radius: 6px; text-align: left; font-weight: bold; }} QPushButton:hover {{ background: #183324; }}")
+        b_bp.clicked.connect(lambda: self._pick("bypass_25w"))
+        lay.addWidget(b_bp)
+
+        b_slow = QPushButton("POWER BANK 30W · CARGA LENTA\nTeto AC <= 20.5W · carrega a bateria devagar (~6W) + ECO ULTRA")
+        b_slow.setStyleSheet(f"QPushButton {{ background: #10202B; border: 1px solid {SIG_CYAN}; color: {TXT_PRIMARY}; padding: 12px; border-radius: 6px; text-align: left; font-weight: bold; }} QPushButton:hover {{ background: #162E3D; }}")
+        b_slow.clicked.connect(lambda: self._pick("limit_25w"))
+        lay.addWidget(b_slow)
+
+        b_ac = QPushButton("FONTE ORIGINAL 135W · TACAR FOGO (NORMAL)\nLibera carga rapida 135W no CI e volta pro modo normal / MONSTRO")
+        b_ac.setStyleSheet(f"QPushButton {{ background: {ACCENT_ORANGE_DIM}; border: 1px solid {ACCENT_ORANGE}; color: {TXT_PRIMARY}; padding: 12px; border-radius: 6px; text-align: left; font-weight: bold; }} QPushButton:hover {{ background: #4D241A; }}")
+        b_ac.clicked.connect(lambda: self._pick("off"))
+        lay.addWidget(b_ac)
+
+    def _pick(self, mode: str):
+        self.choice = mode
+        self.accept()
+
+
 class NitroPowerWindow(QMainWindow):
     def __init__(self, start_hidden: bool = False):
         super().__init__()
@@ -701,6 +807,7 @@ class NitroPowerWindow(QMainWindow):
         self.fan_btns = {}
         self.chg_btns = {}
         self.btn_bat80 = None
+        self._ask_dialog_open = False
 
         self.setWindowTitle("Nitro Power Linux  —  Acer Nitro 5 AN515-44 (Ryzen 5 4600H + GTX 1650)")
         if os.path.exists(ICON_PATH):
@@ -737,6 +844,7 @@ class NitroPowerWindow(QMainWindow):
             self.hide()
         self._apply_boot_preset(early_boot=start_hidden)
         self.refresh_tick()
+        QTimer.singleShot(2200, self._check_ask_source)
 
     def _card(self) -> QFrame:
         f = QFrame()
@@ -947,8 +1055,8 @@ class NitroPowerWindow(QMainWindow):
         chg_row = QHBoxLayout(); chg_row.setSpacing(8)
         for ck, clbl in (
             ("off", "NORMAL (135W)"),
-            ("bypass_25w", "BYPASS 0W BAT (AC 25W + ECO)"),
-            ("limit_25w", "CARGA LENTA (AC 25W + ECO)"),
+            ("bypass_25w", "BYPASS 0W BAT (AC 20.5W + ECO)"),
+            ("limit_25w", "CARGA LENTA (AC 20.5W + ECO)"),
         ):
             b = QPushButton(clbl)
             b.clicked.connect(lambda _, m=ck, l=clbl: self.set_charger_mode(m, l))
@@ -999,6 +1107,9 @@ class NitroPowerWindow(QMainWindow):
         a_norm = QAction("Carregador: NORMAL (135W)", self)
         a_norm.triggered.connect(lambda: self.set_charger_mode("off", "NORMAL (135W)"))
         menu.addAction(a_norm)
+        a_ask = QAction("Escolher Fonte (Power Bank / 135W)...", self)
+        a_ask.triggered.connect(lambda: self.show_source_choice_dialog(from_flag=False))
+        menu.addAction(a_ask)
         menu.addSeparator()
         self.tray_detect_act = QAction("", self)
         self.tray_detect_act.triggered.connect(self.toggle_detect)
@@ -1074,6 +1185,37 @@ class NitroPowerWindow(QMainWindow):
             f"Trava 80% EC -> {'ON' if want else 'OFF'}",
             lambda: (run_helper("set-battery-limiter", want), self.hw.read_charger(force=True)),
         )
+
+    def _check_ask_source(self):
+        if self._ask_dialog_open:
+            return
+        if os.path.exists(ASK_SOURCE_FILE):
+            self.show_source_choice_dialog(from_flag=True)
+
+    def show_source_choice_dialog(self, from_flag: bool = False):
+        if self._ask_dialog_open:
+            return
+        self._ask_dialog_open = True
+        try:
+            bat = self.hw.read_battery()
+            dlg = SourceChoiceDialog(bat["raw_pct"], bat["pct"], parent=self if self.isVisible() else None)
+            dlg.exec()
+            choice = dlg.choice
+            if from_flag:
+                run_helper("clear-ask-source")
+            if choice == "bypass_25w":
+                self.set_charger_mode("bypass_25w", "BYPASS 0W BAT (AC 20.5W + ECO)")
+            elif choice == "limit_25w":
+                self.set_charger_mode("limit_25w", "CARGA LENTA (AC 20.5W + ECO)")
+            elif choice == "off":
+                self.set_charger_mode("off", "NORMAL (135W)")
+                bat_now = self.hw.read_battery()
+                if bat_now["ac"]:
+                    self.trigger_mode("monstro", "MONSTRO (FONTE 135W)")
+                else:
+                    self.trigger_mode("auto", "AUTO")
+        finally:
+            self._ask_dialog_open = False
 
     def _update_detect_visual(self):
         if hasattr(self, "btn_detect"):
@@ -1195,7 +1337,7 @@ class NitroPowerWindow(QMainWindow):
             return
         if ac_online:
             # Se modo Power Bank 30W / Bypass estiver ativo, NUNCA subir para MONSTRO ao plugar AC!
-            if self.hw.read_charger().get("mode", "off") != "off":
+            if self.hw.read_charger_fast().get("mode", "off") != "off":
                 self.ac_auto_monstro = False
                 self.lbl_status.setText("AC detectado com CI BQ24780S limitado — mantendo ECO!")
                 return
@@ -1262,8 +1404,11 @@ class NitroPowerWindow(QMainWindow):
         gtx_busy = gtx["busy"]
         gtx_w = gtx["watts"]
 
-        # Tray icon update
-        chg = self.hw.read_charger()
+        # Tray icon update (minimizado: leitura leve sem sudo/EC SMBus!)
+        if os.path.exists(ASK_SOURCE_FILE) and not self._ask_dialog_open:
+            QTimer.singleShot(50, self._check_ask_source)
+        win_visible = self.isVisible() and not self.isMinimized()
+        chg = self.hw.read_charger() if win_visible else self.hw.read_charger_fast()
         chg_mode = chg.get("mode", "off")
         if bat["ac"] and chg_mode != "off":
             t_txt = "BP" if chg_mode.startswith("bypass") else "25"
@@ -1275,7 +1420,7 @@ class NitroPowerWindow(QMainWindow):
         w_lbl = (f"AC {chg.get('label', '')}" if (bat["ac"] and chg_mode != "off") else ("AC" if bat["ac"] else f"-{bat['watts']:.1f}W (~{bat['hours']:.1f}h)"))
         self.tray.setToolTip(f"Nitro Power | {w_lbl} | Bat {bat['pct']}% | GTX {gtx_str}")
 
-        if not self.isVisible() or self.isMinimized():
+        if not win_visible:
             self.timer.setInterval(1000)
             return
         self.timer.setInterval(1000)
@@ -1350,7 +1495,7 @@ class NitroPowerWindow(QMainWindow):
 
         # Meters (100% dados reais de sensores — ZERO estimativas!)
         if bat["ac"]:
-            if chg.get("ok") and chg.get("inhibit"):
+            if chg.get("ok") and chg_mode != "off" and chg.get("inhibit"):
                 bw = chg.get("bat_live_w", 0.0)
                 self.m_watts.setText("BYPASS 0W")
                 self.m_watts.setStyleSheet(f"color: {SIG_GREEN}; font-family: Monospace; font-size: 21px; font-weight: bold;")
@@ -1387,7 +1532,7 @@ class NitroPowerWindow(QMainWindow):
         self.m_apu_sub.setText(f"{t_show:.1f} C · {apu_src}")
 
         self.m_bat.setText(f"{bat['pct']}%" if bat["ac"] else f"~{bat['hours']:.1f} h")
-        self.m_bat_sub.setText(f"{bat['pct']}% · {bat['rem_wh']:.1f}/{bat['full_wh']:.1f}Wh")
+        self.m_bat_sub.setText(f"{bat['pct']}% util ({bat['raw_pct']}% real) · {bat['usable_wh']:.1f}/{bat['full_wh']*0.95:.1f}Wh")
 
         self.m_gtx.setText(gtx_str)
         gtx_col = ACCENT_ORANGE if gtx_busy else SIG_GREEN
