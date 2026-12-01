@@ -140,6 +140,14 @@ class LinuxHw:
         self._gtx_pci = self._find_gtx_pci()
         self._last_smu = {"available": False, "stapm_limit": -1, "stapm_value": -1, "fast_limit": -1, "fast_value": -1, "tctl_limit": -1, "tctl_value": -1}
         self._last_smu_ts = 0.0
+        self._prev_rapl: Optional[Tuple[float, int, int]] = None
+        self._last_rapl = {"ok": False, "pkg_w": -1.0, "core_w": -1.0}
+        self._last_rapl_ts = 0.0
+        self._last_gtx_smi_ts = 0.0
+        self._last_gtx = {
+            "label": "N/A", "busy": False, "sleeping": False,
+            "watts": 0.0, "pstate": "", "temp_c": -1, "util": 0, "rtd3_supported": True,
+        }
         self.fan_mode = "AUTO"
 
     @staticmethod
@@ -198,15 +206,84 @@ class LinuxHw:
         hours = (rem_wh / watts) if (not ac and watts > 0.5) else 0.0
         return {"ac": ac, "charging": charging, "watts": watts, "pct": pct, "volt": volt, "rem_wh": rem_wh, "full_wh": full_wh, "hours": hours}
 
-    def read_gtx(self) -> Tuple[str, bool]:
+    def read_gtx(self) -> dict:
         if not self._gtx_pci:
-            return ("N/A", False)
+            return {"label": "N/A", "busy": False, "sleeping": False, "watts": 0.0, "pstate": "", "temp_c": -1, "util": 0, "rtd3_supported": False}
         st = read_file(os.path.join(self._gtx_pci, "power", "runtime_status"), "unknown")
         if st == "suspended":
-            return ("D3 SLEEP", False)
-        if st == "active":
-            return ("D0 ATIVA", True)
-        return (st.upper(), False)
+            self._last_gtx = {
+                "label": "D3 SLEEP", "busy": False, "sleeping": True,
+                "watts": 0.0, "pstate": "D3", "temp_c": -1, "util": 0, "rtd3_supported": True,
+            }
+            return self._last_gtx
+
+        # GPU ja esta acordada (D0): le dados 100% reais do driver/nvidia-smi (0% wakeup extra!)
+        now = time.monotonic()
+        if now - self._last_gtx_smi_ts >= 2.0 or not self._last_gtx.get("pstate"):
+            self._last_gtx_smi_ts = now
+            pci_addr = os.path.basename(self._gtx_pci)
+            pwr_txt = read_file(f"/proc/driver/nvidia/gpus/{pci_addr}/power", "")
+            rtd3_ok = "Not supported" not in pwr_txt
+            pstate, watts, temp_c, util = "D0", 0.0, -1, 0
+            if shutil.which("nvidia-smi"):
+                try:
+                    r = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=pstate,power.draw,temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
+                    if len(parts) >= 4:
+                        pstate = parts[0]
+                        watts = float(parts[1]) if parts[1].replace(".", "", 1).isdigit() else 0.0
+                        temp_c = int(float(parts[2])) if parts[2].replace(".", "", 1).isdigit() else -1
+                        util = int(float(parts[3])) if parts[3].replace(".", "", 1).isdigit() else 0
+                except Exception:
+                    pass
+            busy = (watts > 3.5) or (util > 5) or (pstate not in ("P8", "D3", ""))
+            label = f"{pstate} · {watts:.1f}W" if watts > 0 else f"{pstate} ATIVA"
+            self._last_gtx = {
+                "label": label, "busy": busy, "sleeping": False,
+                "watts": watts, "pstate": pstate, "temp_c": temp_c, "util": util, "rtd3_supported": rtd3_ok,
+            }
+        return self._last_gtx
+
+    def read_real_apu_power(self) -> dict:
+        # 1) RAPL real (0.01W precisao p/ package-0 e cores — funciona mesmo com Secure Boot ON!)
+        now = time.monotonic()
+        if now - self._last_rapl_ts >= 0.8:
+            self._last_rapl_ts = now
+            res = run_helper("read-rapl")
+            if res.get("ok"):
+                pkg_uj = res["pkg_uj"]
+                core_uj = res["core_uj"]
+                pkg_max = res.get("pkg_max", 0)
+                core_max = res.get("core_max", 0)
+                if self._prev_rapl:
+                    t0, p0, c0 = self._prev_rapl
+                    dt = now - t0
+                    if dt > 0.2:
+                        dp = pkg_uj - p0
+                        if dp < 0 and pkg_max > 0:
+                            dp += pkg_max
+                        pkg_w = max(0.0, (dp / 1e6) / dt)
+                        core_w = -1.0
+                        if core_uj >= 0 and c0 >= 0:
+                            dc = core_uj - c0
+                            if dc < 0 and core_max > 0:
+                                dc += core_max
+                            core_w = max(0.0, min(pkg_w, (dc / 1e6) / dt))
+                        if pkg_w <= 120.0:
+                            self._last_rapl = {"ok": True, "pkg_w": pkg_w, "core_w": core_w}
+                self._prev_rapl = (now, pkg_uj, core_uj)
+        if self._last_rapl.get("ok"):
+            return self._last_rapl
+        # 2) Fallback: amdgpu hwmon power1_input (PPT real do kernel em uW)
+        for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+            if read_file(os.path.join(hw, "name")).lower() == "amdgpu":
+                pw = read_file(os.path.join(hw, "power1_input"))
+                if pw.isdigit():
+                    return {"ok": True, "pkg_w": int(pw) / 1e6, "core_w": -1.0}
+        return {"ok": False, "pkg_w": -1.0, "core_w": -1.0}
 
     def read_cpu(self) -> Tuple[float, int, int]:
         pct = 0.0
@@ -991,12 +1068,15 @@ class NitroPowerWindow(QMainWindow):
     def refresh_tick(self):
         bat = self.hw.read_battery()
         self._check_ac_transition(bat["ac"])
-        gtx_str, gtx_awake = self.hw.read_gtx()
+        gtx = self.hw.read_gtx()
+        gtx_str = gtx["label"]
+        gtx_busy = gtx["busy"]
+        gtx_w = gtx["watts"]
 
         # Tray icon update
         t_txt = "AC" if bat["ac"] else str(int(round(bat["watts"])))
         t_col = SIG_BLUE if bat["ac"] else (SIG_GREEN if bat["watts"] <= 15.5 else SIG_AMBER if bat["watts"] <= 20.0 else SIG_RED)
-        self.tray.setIcon(self._make_tray_icon(t_txt, t_col, gtx_awake and not bat["ac"]))
+        self.tray.setIcon(self._make_tray_icon(t_txt, t_col, gtx_busy and not bat["ac"]))
         w_lbl = "AC" if bat["ac"] else f"-{bat['watts']:.1f}W (~{bat['hours']:.1f}h)"
         self.tray.setToolTip(f"Nitro Power | {w_lbl} | Bat {bat['pct']}% | GTX {gtx_str}")
 
@@ -1008,6 +1088,7 @@ class NitroPowerWindow(QMainWindow):
         cpu_pct, mhz, cores = self.hw.read_cpu()
         temp_c, cpu_rpm, gpu_rpm = self.hw.read_temp_and_fans()
         smu = self.hw.read_smu()
+        rapl = self.hw.read_real_apu_power()
         br = self.hw.read_brightness()
         hz = self.hw.read_hz()
         flags = self.hw.read_sys_flags()
@@ -1056,60 +1137,87 @@ class NitroPowerWindow(QMainWindow):
         self.lbl_ctrl.setText("[ AUTO · TOMADA/BAT ]" if cur_mode == "auto" else "[ MANUAL · TRAVADO ]")
         self.lbl_ctrl.setStyleSheet(f"color: {SIG_GREEN if cur_mode == 'auto' else ACCENT_ORANGE}; font-family: Monospace; font-weight: bold;")
 
-        # Meters
+        # Meters (100% dados reais de sensores — ZERO estimativas!)
         if bat["ac"]:
             self.m_watts.setText(f"+{bat['watts']:.1f} W" if bat["charging"] else "TOMADA")
-            self.m_watts.setStyleSheet(f"color: {SIG_BLUE}; font-family: Monospace; font-size: 20px; font-weight: bold;")
+            self.m_watts.setStyleSheet(f"color: {SIG_BLUE}; font-family: Monospace; font-size: 21px; font-weight: bold;")
             self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Carregando' if bat['charging'] else 'AC'}")
         else:
             self.m_watts.setText(f"-{bat['watts']:.2f} W")
-            self.m_watts.setStyleSheet(f"color: {t_col}; font-family: Monospace; font-size: 20px; font-weight: bold;")
+            self.m_watts.setStyleSheet(f"color: {t_col}; font-family: Monospace; font-size: 21px; font-weight: bold;")
             self.m_watts_sub.setText(f"{bat['volt']:.2f}V · {'Sweet spot OK' if bat['watts'] <= 15.5 else 'Acima 15W'}")
 
-        apu_w = smu["fast_value"] if smu.get("available") and smu["fast_value"] >= 0 else (smu["stapm_value"] if smu.get("available") else round(1.8 + cpu_pct * 0.08, 1))
-        self.m_apu.setText(f"{apu_w:.1f} W")
+        if smu.get("available") and smu["fast_value"] >= 0:
+            apu_w = smu["fast_value"]
+            apu_src = f"Teto {int(smu['stapm_limit'])}W (SMU)" if smu["stapm_limit"] > 0 else "SMU"
+        elif smu.get("available") and smu["stapm_value"] >= 0:
+            apu_w = smu["stapm_value"]
+            apu_src = f"Teto {int(smu['stapm_limit'])}W (SMU)"
+        elif rapl.get("ok") and rapl["pkg_w"] >= 0:
+            apu_w = rapl["pkg_w"]
+            apu_src = "RAPL real"
+        else:
+            apu_w = -1.0
+            apu_src = "Sem sensor"
+
+        self.m_apu.setText(f"{apu_w:.2f} W" if apu_w >= 0 else "-- W")
         t_show = smu["tctl_value"] if smu.get("available") and smu["tctl_value"] > 0 else temp_c
-        lim_show = (
-            f"Teto {int(smu['stapm_limit'])}W"
-            if smu.get("available") and smu["stapm_limit"] > 0
-            else ("Lockdown SB" if smu.get("lockdown") else "SMU")
-        )
-        self.m_apu_sub.setText(f"{t_show:.1f} C · {lim_show}")
+        self.m_apu_sub.setText(f"{t_show:.1f} C · {apu_src}")
 
         self.m_bat.setText(f"{bat['pct']}%" if bat["ac"] else f"~{bat['hours']:.1f} h")
         self.m_bat_sub.setText(f"{bat['pct']}% · {bat['rem_wh']:.1f}/{bat['full_wh']:.1f}Wh")
 
         self.m_gtx.setText(gtx_str)
-        self.m_gtx.setStyleSheet(f"color: {ACCENT_ORANGE if gtx_awake else SIG_GREEN}; font-family: Monospace; font-size: 20px; font-weight: bold;")
-        self.m_gtx_sub.setText(f"ASPM: {flags['aspm']} · {'Boost ON' if flags['boost'] else 'Boost OFF'}")
+        gtx_col = ACCENT_ORANGE if gtx_busy else SIG_GREEN
+        self.m_gtx.setStyleSheet(f"color: {gtx_col}; font-family: Monospace; font-size: 21px; font-weight: bold;")
+        if gtx["sleeping"]:
+            self.m_gtx_sub.setText(f"0.0W · ASPM: {flags['aspm']}")
+        else:
+            t_gtx = f"{gtx['temp_c']}C" if gtx["temp_c"] >= 0 else "--C"
+            rtd3_tag = "Idle (sem _PR3)" if (not gtx_busy and not gtx["rtd3_supported"]) else ("Em carga" if gtx_busy else "Idle")
+            self.m_gtx_sub.setText(f"{t_gtx} · {gtx['util']}% · {rtd3_tag}")
 
         self.m_cpu.setText(f"{int(round(cpu_pct))}% · {hz}Hz")
-        self.m_cpu_sub.setText(f"{mhz} MHz · {cores}/6 nucleos")
+        self.m_cpu_sub.setText(f"{mhz} MHz · {cores}/6c · {'Boost' if flags['boost'] else 'NoBoost'}")
 
         if cpu_rpm >= 0:
             self.lbl_rpm.setText(f"VENTOINHAS NITRO 5: CPU {cpu_rpm} RPM · GPU {max(0, gpu_rpm)} RPM")
 
-        # Oscilloscope + Breakdown
-        self.scope.push(0.0 if bat["ac"] else bat["watts"], apu_w, cpu_pct, time.strftime("%H:%M:%S"))
-        screen_w = round(0.6 + (br / 100.0) * 3.2 + (2.5 if hz > 90 else 0.3), 1)
-        gtx_w = 5.0 if gtx_awake else 0.0
-        io_w = 1.4 if flags["nvme_eco"] else 2.5
-        total_w = bat["watts"] if (not bat["ac"] and bat["watts"] > 1.0) else (apu_w + screen_w + gtx_w + io_w + 2.0)
-        board_w = max(0.8, round(total_w - apu_w - screen_w - gtx_w - io_w, 1))
-        items = [
-            (f"APU Ryzen ({cores}/6c)", apu_w, SIG_GOLD),
-            (f"Tela ({br}% · {hz}Hz)", screen_w, SIG_CYAN),
-            ("2xNVMe+WiFi", io_w, SIG_VIOLET),
-            ("Placa/32GB/Fans", board_w, "#94A3B8"),
-            (f"GTX 1650 ({'D0' if gtx_awake else 'D3'})", gtx_w, SIG_RED),
-        ]
-        tip = "Na tomada (AC): potencia liberada!" if bat["ac"] else (
-            "! GTX 1650 acordada (+5W)" if gtx_awake else (
-                "! Tela 144Hz (+2.5W) -> baixe p/ 60Hz" if hz > 90 else "Sweet spot otimizado!"
+        # Oscilloscope + Breakdown (100% REAL — ZERO valores chutados!)
+        apu_plot = max(0.0, apu_w) if apu_w >= 0 else 0.0
+        self.scope.push(0.0 if bat["ac"] else bat["watts"], apu_plot, cpu_pct, time.strftime("%H:%M:%S"))
+
+        items = []
+        if rapl.get("ok") and rapl["core_w"] >= 0 and apu_w >= 0:
+            core_w = min(apu_w, rapl["core_w"])
+            soc_w = max(0.0, apu_w - core_w)
+            items.append((f"CPU Cores ({cores}/6c · RAPL)", core_w, SIG_GOLD))
+            items.append(("APU SoC + Vega 6 (RAPL)", soc_w, SIG_AMBER))
+        elif apu_w >= 0:
+            items.append((f"APU Ryzen ({cores}/6c · real)", apu_w, SIG_GOLD))
+
+        gtx_lbl = f"GTX 1650 ({gtx['pstate'] or 'D0'} · real)" if not gtx["sleeping"] else "GTX 1650 (D3 Sleep)"
+        items.append((gtx_lbl, gtx_w, SIG_RED if gtx_busy else SIG_GREEN))
+
+        if not bat["ac"] and bat["watts"] > 0.5:
+            measured_sub = (apu_plot if apu_w >= 0 else 0.0) + gtx_w
+            rest_w = max(0.0, bat["watts"] - measured_sub)
+            items.append((f"Resto (Tela {br}% {hz}Hz + Placa/SSD/WiFi)", rest_w, SIG_CYAN))
+            total_w = bat["watts"]
+            tot_lbl = f"CONSUMO REAL (BAT1)  ·  TOTAL {total_w:.2f}W"
+        else:
+            total_w = sum(x[1] for x in items)
+            tot_lbl = f"SENSORES REAIS (APU+GTX)  ·  {total_w:.2f}W"
+
+        tip = "Na tomada (AC) · sensores 100% reais" if bat["ac"] else (
+            f"! GTX 1650 em carga ({gtx_w:.1f}W)" if gtx_busy else (
+                "! Tela 144Hz -> baixe p/ 60Hz" if hz > 90 else (
+                    f"Sweet spot OK · GTX {gtx['pstate']} ({gtx_w:.1f}W)" if bat["watts"] <= 15.5 else "Acima de 15W · reduza brilho/carga"
+                )
             )
         )
-        self.lbl_btotal.setText(f"COMPOSICAO DO CONSUMO   ·   TOTAL {total_w:.1f}W")
-        self.breakdown.update_data(items, total_w, tip, SIG_BLUE if bat["ac"] else SIG_GREEN)
+        self.lbl_btotal.setText(tot_lbl)
+        self.breakdown.update_data(items, total_w, tip, SIG_BLUE if bat["ac"] else (ACCENT_ORANGE if gtx_busy else SIG_GREEN))
 
 
 def main():

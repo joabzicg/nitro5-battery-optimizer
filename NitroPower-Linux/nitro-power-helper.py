@@ -285,6 +285,23 @@ def cmd_set_fans(mode: str, pct: int = 50):
     print(json.dumps({"ok": False, "error": "Backend de fan Acer nao encontrado"}))
 
 
+def cmd_read_rapl():
+    pkg = read_sysfs("/sys/class/powercap/intel-rapl:0/energy_uj")
+    core = read_sysfs("/sys/class/powercap/intel-rapl:0:0/energy_uj")
+    pkg_max = read_sysfs("/sys/class/powercap/intel-rapl:0/max_energy_range_uj")
+    core_max = read_sysfs("/sys/class/powercap/intel-rapl:0:0/max_energy_range_uj")
+    if pkg.isdigit():
+        print(json.dumps({
+            "ok": True,
+            "pkg_uj": int(pkg),
+            "core_uj": int(core) if core.isdigit() else -1,
+            "pkg_max": int(pkg_max) if pkg_max.isdigit() else 0,
+            "core_max": int(core_max) if core_max.isdigit() else 0,
+        }))
+    else:
+        print(json.dumps({"ok": False}))
+
+
 def main():
     if len(sys.argv) < 2:
         print(json.dumps({"error": "comando obrigatorio"}))
@@ -292,6 +309,8 @@ def main():
     cmd = sys.argv[1]
     if cmd == "read-smu":
         cmd_read_smu()
+    elif cmd == "read-rapl":
+        cmd_read_rapl()
     elif cmd == "apply-smu" and len(sys.argv) >= 8:
         cmd_apply_smu(*[int(x) for x in sys.argv[2:8]])
     elif cmd == "set-cores" and len(sys.argv) >= 3:
