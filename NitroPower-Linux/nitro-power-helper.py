@@ -709,25 +709,202 @@ def cmd_read_rapl():
         print(json.dumps({"ok": False}))
 
 
-def cmd_set_gtx_eco(enable: int):
-    """Corta clocks da GTX 1650 pro piso absoluto (300MHz) no modo ECO, ou restaura no modo normal."""
+GTX_LOCK_STATE_FILE = "/run/nitro-power-gtx-cap"
+
+
+def _apply_cpu_max_freq(max_khz: int) -> int:
+    """Aplica teto real de frequencia em TODOS os threads online (acpi-cpufreq exige todos)."""
+    max_khz = max(1400000, min(3000000, int(max_khz)))
+    for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq")):
+        cpu_dir = os.path.dirname(os.path.dirname(p))
+        on_p = os.path.join(cpu_dir, "online")
+        if os.path.exists(on_p) and read_sysfs(on_p) == "0":
+            continue
+        write_sysfs(p, str(max_khz))
+    v = read_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
+    return int(v) if v.isdigit() else max_khz
+
+
+def _apply_igpu_dpm(mode: str, abm: int = -1) -> dict:
+    """Controla de fato o DPM da AMD Vega 6 (200MHz / <=700MHz / auto) e ABM do painel."""
+    dpm_p = "/sys/class/drm/card1/device/power_dpm_force_performance_level"
+    sclk_p = "/sys/class/drm/card1/device/pp_dpm_sclk"
+    abm_p = "/sys/class/drm/card1-eDP-1/amdgpu/panel_power_savings"
+    if os.path.exists(dpm_p):
+        if mode == "low":
+            write_sysfs(dpm_p, "low")
+        elif mode == "cap700":
+            write_sysfs(dpm_p, "manual")
+            write_sysfs(sclk_p, "0 1")
+        elif mode == "high":
+            write_sysfs(dpm_p, "high")
+        else:
+            write_sysfs(dpm_p, "auto")
+    if abm >= 0 and os.path.exists(abm_p):
+        write_sysfs(abm_p, str(max(0, min(4, int(abm)))))
+    return {
+        "dpm": read_sysfs(dpm_p),
+        "abm": int(read_sysfs(abm_p) or -1) if read_sysfs(abm_p).isdigit() else -1,
+    }
+
+
+def _apply_gtx_cap(max_mhz: int) -> dict:
+    """Trava clock real de hardware da GTX 1650 com Persistence Mode ON (nunca reseta sozinho!).
+    max_mhz == 0 -> destrava full (1785 MHz); max_mhz > 0 -> trava em [300, max_mhz] MHz."""
     nvsmi = shutil.which("nvidia-smi")
+    write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
+    write_sysfs("/sys/bus/pci/devices/0000:01:00.1/power/control", "auto")
     ok = True
-    detail = ""
-    if enable:
-        # Garante PM auto na GTX e no audio HDMI da NVIDIA (nunca faz PCIe unbind — sobe +6W!)
-        write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
-        write_sysfs("/sys/bus/pci/devices/0000:01:00.1/power/control", "auto")
-        if nvsmi:
-            r = subprocess.run([nvsmi, "-lgc", "300,300"], capture_output=True, text=True, timeout=4)
+    if nvsmi:
+        # Persistence Mode ON garante que o driver NVIDIA NAO apague o -lgc quando o ultimo cliente fecha!
+        pm_q = subprocess.run(
+            [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=4,
+        )
+        if "Enabled" not in (pm_q.stdout or ""):
+            subprocess.run([nvsmi, "-pm", "1"], capture_output=True, text=True, timeout=5)
+        if max_mhz > 0:
+            cap = max(300, min(1785, int(max_mhz)))
+            r = subprocess.run([nvsmi, "-lgc", f"300,{cap}"], capture_output=True, text=True, timeout=4)
             ok = r.returncode == 0
-            detail = "locked_300mhz"
-    else:
-        if nvsmi:
+        else:
+            cap = 0
             r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
             ok = r.returncode == 0
-            detail = "unlocked"
-    print(json.dumps({"ok": ok, "gtx_eco": bool(enable), "detail": detail}))
+    else:
+        cap = 0
+        ok = False
+    try:
+        with open(GTX_LOCK_STATE_FILE, "w", encoding="utf-8") as f:
+            f.write(str(cap))
+    except OSError:
+        pass
+    return {"ok": ok, "gtx_cap_mhz": cap}
+
+
+def cmd_set_gtx_eco(enable: int):
+    res = _apply_gtx_cap(300 if enable else 0)
+    print(json.dumps({"ok": res["ok"], "gtx_eco": bool(enable), "gtx_cap_mhz": res["gtx_cap_mhz"]}))
+
+
+def cmd_set_gtx_cap(max_mhz: int):
+    print(json.dumps(_apply_gtx_cap(max_mhz)))
+
+
+def cmd_set_cpu_max(max_khz: int):
+    actual = _apply_cpu_max_freq(max_khz)
+    print(json.dumps({"ok": True, "max_khz": actual}))
+
+
+def cmd_set_igpu_dpm(mode: str, abm: int = -1):
+    res = _apply_igpu_dpm(mode, abm)
+    print(json.dumps({"ok": True, **res}))
+
+
+def cmd_enforce_hw(spec_json: str):
+    """Aplica e VERIFICA em hardware todos os registradores do preset numa unica chamada atomica."""
+    spec = json.loads(spec_json)
+    # 1) CPU cores
+    cores = max(2, min(6, int(spec.get("cores", 6))))
+    target_threads = cores * 2
+    cpus = sorted(int(os.path.basename(p)[3:]) for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"))
+    for idx, cpu in enumerate(cpus):
+        if cpu == 0:
+            continue
+        on_p = f"/sys/devices/system/cpu/cpu{cpu}/online"
+        if os.path.exists(on_p):
+            write_sysfs(on_p, "1" if idx < target_threads else "0")
+
+    # 2) CPU boost + governor + hard max_freq
+    boost = 1 if spec.get("boost", True) else 0
+    write_sysfs("/sys/devices/system/cpu/cpufreq/boost", str(boost))
+    epp = str(spec.get("epp", "balance_power"))
+    gov_map = {
+        "power": "powersave",
+        "powersave": "powersave",
+        "balance_power": "schedutil",
+        "balance_performance": "schedutil",
+        "performance": "performance",
+    }
+    gov = gov_map.get(epp, "schedutil")
+    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+        cpu_dir = os.path.dirname(os.path.dirname(p))
+        on_p = os.path.join(cpu_dir, "online")
+        if os.path.exists(on_p) and read_sysfs(on_p) == "0":
+            continue
+        write_sysfs(p, gov)
+    for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
+        write_sysfs(p, epp)
+    actual_max_khz = _apply_cpu_max_freq(int(spec.get("cpu_max_khz", 3000000)))
+
+    # 3) ASPM + Plataforma (NVMe / Wi-Fi / USB sem tocar em HID mouse!)
+    aspm = str(spec.get("aspm", "powersave"))
+    if aspm in ("default", "performance", "powersave", "powersupersave"):
+        write_sysfs("/sys/module/pcie_aspm/parameters/policy", aspm)
+    nvme_eco = bool(spec.get("nvme_eco", False))
+    usb_eco = bool(spec.get("usb_eco", False))
+    for p in glob.glob("/sys/class/nvme/nvme*/power/control"):
+        write_sysfs(p, "auto" if nvme_eco else "on")
+    usb_ctrl = "auto" if usb_eco else "on"
+    for p in glob.glob("/sys/bus/usb/devices/*/power/control"):
+        dev_dir = os.path.dirname(os.path.dirname(p))
+        is_hid = any(read_sysfs(cp) == "03" for cp in glob.glob(os.path.join(dev_dir, "*:*/bInterfaceClass")))
+        write_sysfs(p, "on" if is_hid else usb_ctrl)
+
+    # 4) AMD Vega 6 iGPU DPM + ABM
+    igpu = _apply_igpu_dpm(str(spec.get("igpu_dpm", "auto")), int(spec.get("abm", -1)))
+
+    # 5) NVIDIA GTX 1650 hardware clock lock + persistence mode
+    gtx = _apply_gtx_cap(int(spec.get("gtx_cap_mhz", 0)))
+
+    # 6) Ryzen SMU real limits via ryzenadj
+    smu_ok = False
+    if os.path.isfile(RYZENADJ):
+        stapm = max(6, min(65, int(spec.get("stapm_w", 25))))
+        fast = max(stapm, min(72, int(spec.get("fast_w", 30))))
+        tctl = max(60, min(98, int(spec.get("tctl_c", 82))))
+        tdc = int(spec.get("tdc_a", 0))
+        edc = int(spec.get("edc_a", 0))
+        args = [
+            RYZENADJ,
+            f"--stapm-limit={stapm * 1000}",
+            f"--fast-limit={fast * 1000}",
+            f"--slow-limit={stapm * 1000}",
+            f"--tctl-temp={tctl}",
+        ]
+        if tdc > 0:
+            args.append(f"--vrm-current={tdc * 1000}")
+        if edc > 0:
+            args.append(f"--vrmmax-current={edc * 1000}")
+        if spec.get("power_saving", False):
+            args.append("--power-saving")
+        elif stapm >= 50:
+            args.append("--max-performance")
+        def _do_smu():
+            r = subprocess.run(args, capture_output=True, text=True, timeout=6)
+            return r.returncode == 0
+        try:
+            smu_ok = with_smu_lock(_do_smu)
+        except Exception:
+            smu_ok = False
+
+    # Readback real de hardware!
+    online_threads = sum(
+        1 for c in cpus
+        if c == 0 or read_sysfs(f"/sys/devices/system/cpu/cpu{c}/online") != "0"
+    )
+    print(json.dumps({
+        "ok": True,
+        "cores": max(1, online_threads // 2),
+        "boost": read_sysfs("/sys/devices/system/cpu/cpufreq/boost") == "1",
+        "gov": read_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+        "max_mhz": actual_max_khz // 1000,
+        "igpu_dpm": igpu["dpm"],
+        "abm": igpu["abm"],
+        "gtx_cap_mhz": gtx["gtx_cap_mhz"],
+        "gtx_ok": gtx["ok"],
+        "smu_ok": smu_ok,
+    }))
 
 
 def main():
@@ -766,6 +943,15 @@ def main():
         cmd_set_platform(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     elif cmd == "set-gtx-eco" and len(sys.argv) >= 3:
         cmd_set_gtx_eco(int(sys.argv[2]))
+    elif cmd == "set-gtx-cap" and len(sys.argv) >= 3:
+        cmd_set_gtx_cap(int(sys.argv[2]))
+    elif cmd == "set-cpu-max" and len(sys.argv) >= 3:
+        cmd_set_cpu_max(int(sys.argv[2]))
+    elif cmd == "set-igpu-dpm" and len(sys.argv) >= 3:
+        abm = int(sys.argv[3]) if len(sys.argv) >= 4 else -1
+        cmd_set_igpu_dpm(sys.argv[2], abm)
+    elif cmd == "enforce-hw" and len(sys.argv) >= 3:
+        cmd_enforce_hw(sys.argv[2])
     elif cmd == "set-brightness" and len(sys.argv) >= 3:
         cmd_set_brightness(int(sys.argv[2]))
     elif cmd == "set-fans" and len(sys.argv) >= 3:

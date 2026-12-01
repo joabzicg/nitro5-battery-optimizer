@@ -82,14 +82,18 @@ class Preset:
     wifi_eco: bool
     usb_eco: bool
     pp_profile: str
+    cpu_max_khz: int = 3000000
+    igpu_dpm: str = "auto"
+    abm: int = 0
+    gtx_cap_mhz: int = 0
 
 
 PRESETS: List[Preset] = [
-    Preset("eco_ultra", "ECO ULTRA", "8W · 4c · 60Hz", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, False, True, "power-saver"),
-    Preset("eco_agil", "ECO AGIL", "9W · 4c · 60Hz", 9, 10, 72, 24, 32, False, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver"),
-    Preset("equilibrado", "EQUILIBRADO", "25W · 6c · 60Hz", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced"),
-    Preset("desempenho", "DESEMPENHO", "55W · 6c · 144Hz", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
-    Preset("monstro", "MONSTRO", "60W · 95C · 144Hz", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance"),
+    Preset("eco_ultra", "ECO ULTRA", "8W · 1.4GHz · GTX300", 8, 9, 68, 22, 30, True, 60, 15, 4, False, "power", "powersupersave", True, False, True, "power-saver", 1400000, "low", 4, 300),
+    Preset("eco_agil", "ECO AGIL", "9W · 1.7GHz · GTX300", 9, 10, 72, 24, 32, True, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver", 1700000, "cap700", 3, 300),
+    Preset("equilibrado", "EQUILIBRADO", "25W · 3GHz · GTX1200", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced", 3000000, "auto", 1, 1200),
+    Preset("desempenho", "DESEMPENHO", "55W · 6c · GTX FULL", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
+    Preset("monstro", "MONSTRO", "60W · 95C · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
 ]
 
 
@@ -161,6 +165,7 @@ class LinuxHw:
         }
         self._last_chg_ts = 0.0
         self.fan_mode = "AUTO"
+        self.active_preset: Optional[Preset] = None
 
     @staticmethod
     def _find_battery() -> Optional[str]:
@@ -525,8 +530,11 @@ class LinuxHw:
     def read_sys_flags(self) -> dict:
         boost = read_file("/sys/devices/system/cpu/cpufreq/boost", "1") == "1"
         epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "")
+        gov = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "schedutil")
         if not epp:
-            epp = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "schedutil")
+            epp = gov
+        max_khz_s = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", "3000000")
+        cpu_max_khz = int(max_khz_s) if max_khz_s.isdigit() else 3000000
         aspm_raw = read_file("/sys/module/pcie_aspm/parameters/policy", "[default]")
         m = re.search(r"\[([^\]]+)\]", aspm_raw)
         aspm = m.group(1) if m else "default"
@@ -534,27 +542,52 @@ class LinuxHw:
         nvme_eco = all(read_file(p) == "auto" for p in nvmes) if nvmes else False
         usbs = glob.glob("/sys/bus/usb/devices/*/power/control")
         usb_eco = sum(1 for p in usbs if read_file(p) == "auto") > len(usbs) // 2 if usbs else False
-        return {"boost": boost, "epp": epp, "aspm": aspm, "nvme_eco": nvme_eco, "usb_eco": usb_eco}
+        igpu_dpm = read_file("/sys/class/drm/card1/device/power_dpm_force_performance_level", "auto")
+        abm_s = read_file("/sys/class/drm/card1-eDP-1/amdgpu/panel_power_savings", "-1")
+        abm = int(abm_s) if abm_s.isdigit() else -1
+        gtx_cap_s = read_file("/run/nitro-power-gtx-cap", "0")
+        gtx_cap_mhz = int(gtx_cap_s) if gtx_cap_s.isdigit() else 0
+        return {
+            "boost": boost, "epp": epp, "gov": gov, "cpu_max_khz": cpu_max_khz,
+            "aspm": aspm, "nvme_eco": nvme_eco, "usb_eco": usb_eco,
+            "igpu_dpm": igpu_dpm, "abm": abm, "gtx_cap_mhz": gtx_cap_mhz,
+        }
+
+    def preset_hw_spec(self, p: Preset) -> dict:
+        return {
+            "cores": p.cores,
+            "boost": p.boost,
+            "epp": p.epp,
+            "cpu_max_khz": p.cpu_max_khz,
+            "aspm": p.aspm,
+            "nvme_eco": p.nvme_eco,
+            "usb_eco": p.usb_eco,
+            "igpu_dpm": p.igpu_dpm,
+            "abm": p.abm,
+            "gtx_cap_mhz": p.gtx_cap_mhz,
+            "stapm_w": p.stapm_w,
+            "fast_w": p.fast_w,
+            "tctl_c": p.tctl_c,
+            "tdc_a": p.tdc_a,
+            "edc_a": p.edc_a,
+            "power_saving": p.power_saving,
+        }
 
     def apply_preset(self, p: Preset, lock_manual: bool = True, apply_brightness: bool = True):
         if lock_manual:
             save_mode(p.key)
-        run_helper("set-cores", p.cores)
-        run_helper("set-boost", 1 if p.boost else 0)
-        run_helper("set-epp", p.epp)
-        run_helper("set-aspm", p.aspm)
-        run_helper("set-platform", 1 if p.nvme_eco else 0, 1 if p.wifi_eco else 0, 1 if p.usb_eco else 0)
-        # Hardware-only GTX 1650 cut: trava clock no piso de 300 MHz no ECO, destrava nos demais modos
-        run_helper("set-gtx-eco", 1 if p.key in ("eco_ultra", "eco_agil") else 0)
-        if apply_brightness:
-            run_helper("set-brightness", p.brightness)
+        self.active_preset = p
+        # powerprofilesctl ANTES do enforce-hw para nunca sobrescrever governor/ABM que aplicarmos!
         if shutil.which("powerprofilesctl"):
             subprocess.run(["powerprofilesctl", "set", p.pp_profile], capture_output=True, timeout=3)
+        # Aplicacao atomica + readback verificado em hardware (CPU cores/boost/gov/max_freq + SMU + Vega6 DPM + GTX lock + ASPM)
+        run_helper("enforce-hw", json.dumps(self.preset_hw_spec(p)))
+        if apply_brightness:
+            run_helper("set-brightness", p.brightness)
         self.set_hz(p.hz)
         if p.key in ("desempenho", "monstro") and self.fan_mode.startswith("CUSTOM"):
             run_helper("set-fans", "AUTO", 0)
             self.fan_mode = "AUTO"
-        run_helper("apply-smu", p.stapm_w, p.fast_w, p.tctl_c, p.tdc_a, p.edc_a, 1 if p.power_saving else 0)
         self.read_smu(force=True)
 
     def apply_auto(self):
@@ -806,6 +839,7 @@ class NitroPowerWindow(QMainWindow):
         self.boost_btns = {}
         self.epp_btns = {}
         self.aspm_btns = {}
+        self.gtx_btns = {}
         self.fan_btns = {}
         self.chg_btns = {}
         self.btn_bat80 = None
@@ -837,6 +871,7 @@ class NitroPowerWindow(QMainWindow):
         self._build_ui()
         self._setup_tray()
         self._start_dbus_monitors()
+        self._start_hw_watchdog()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_tick)
@@ -996,6 +1031,14 @@ class NitroPowerWindow(QMainWindow):
             self.aspm_btns[av] = b
             aspm_row.addWidget(b)
         lv.addLayout(aspm_row)
+
+        gtx_row = QHBoxLayout(); gtx_row.setSpacing(6)
+        for lbl, cap in (("GTX 300MHz", 300), ("GTX 1200MHz", 1200), ("GTX FULL", 0)):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, c=cap, l=lbl: self.run_bg(l, lambda: (save_mode("custom"), run_helper("set-gtx-cap", c))))
+            self.gtx_btns[cap] = b
+            gtx_row.addWidget(b)
+        lv.addLayout(gtx_row)
         ctrl_grid.addWidget(left, 50)
 
         right = self._card()
@@ -1279,6 +1322,79 @@ class NitroPowerWindow(QMainWindow):
 
         threading.Thread(target=_loop, daemon=True).start()
 
+    def _start_hw_watchdog(self):
+        """Watchdog real de hardware (a cada 6s): se EC/GNOME/NVIDIA/ppd sobrescreverem qualquer
+        registrador do modo ativo (cores, boost, max_freq, governor, Vega6 DPM, ABM, ASPM, SMU STAPM
+        ou Persistence/clock lock da GTX), reaplica em hardware na hora."""
+        def _loop():
+            tick = 0
+            gov_map = {
+                "power": "powersave",
+                "powersave": "powersave",
+                "balance_power": "schedutil",
+                "balance_performance": "schedutil",
+                "performance": "performance",
+            }
+            dpm_expect = {"low": "low", "cap700": "manual", "high": "high", "auto": "auto"}
+            while True:
+                time.sleep(6.0)
+                tick += 1
+                try:
+                    cur_mode = get_saved_mode()
+                    if cur_mode == "custom":
+                        continue
+                    p = self.hw.active_preset
+                    if p is None:
+                        continue
+                    flags = self.hw.read_sys_flags()
+                    _, _, cores = self.hw.read_cpu()
+                    drift = []
+                    if cores != p.cores:
+                        drift.append(f"cores:{cores}!={p.cores}")
+                    if flags["boost"] != p.boost:
+                        drift.append(f"boost:{flags['boost']}!={p.boost}")
+                    if flags["cpu_max_khz"] != p.cpu_max_khz:
+                        drift.append(f"max_khz:{flags['cpu_max_khz']}!={p.cpu_max_khz}")
+                    want_gov = gov_map.get(p.epp, "schedutil")
+                    if flags["gov"] != want_gov:
+                        drift.append(f"gov:{flags['gov']}!={want_gov}")
+                    want_dpm = dpm_expect.get(p.igpu_dpm, "auto")
+                    if flags["igpu_dpm"] and flags["igpu_dpm"] != want_dpm:
+                        drift.append(f"igpu:{flags['igpu_dpm']}!={want_dpm}")
+                    if p.abm >= 0 and flags["abm"] >= 0 and flags["abm"] != p.abm:
+                        drift.append(f"abm:{flags['abm']}!={p.abm}")
+                    if flags["aspm"] != p.aspm:
+                        drift.append(f"aspm:{flags['aspm']}!={p.aspm}")
+                    if flags["gtx_cap_mhz"] != p.gtx_cap_mhz:
+                        drift.append(f"gtx_cap:{flags['gtx_cap_mhz']}!={p.gtx_cap_mhz}")
+
+                    # A cada 24s verifica se o EC da Acer sobrescreveu o STAPM do SMU ou se NVIDIA perdeu Persistence Mode
+                    if not drift and (tick % 4 == 0):
+                        smu = self.hw.read_smu(force=True)
+                        if smu.get("available") and smu.get("stapm_limit", 0) > 0:
+                            if abs(float(smu["stapm_limit"]) - float(p.stapm_w)) >= 2.0:
+                                drift.append(f"smu_stapm:{smu['stapm_limit']:.0f}!={p.stapm_w}")
+                        if not drift and p.gtx_cap_mhz > 0 and shutil.which("nvidia-smi"):
+                            r = subprocess.run(
+                                ["nvidia-smi", "--query-gpu=persistence_mode,clocks.gr", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True, timeout=3,
+                            )
+                            if r.returncode == 0 and r.stdout.strip():
+                                parts = [x.strip() for x in r.stdout.strip().split(",")]
+                                if len(parts) >= 2:
+                                    if "Enabled" not in parts[0]:
+                                        drift.append("gtx_pm:off")
+                                    elif parts[1].isdigit() and int(parts[1]) > p.gtx_cap_mhz + 30:
+                                        drift.append(f"gtx_clk:{parts[1]}>{p.gtx_cap_mhz}")
+
+                    if drift:
+                        run_helper("enforce-hw", json.dumps(self.hw.preset_hw_spec(p)))
+                        self.sig.status.emit(f"Watchdog HW re-travou {p.title} ({', '.join(drift[:3])})")
+                except Exception:
+                    pass
+
+        threading.Thread(target=_loop, daemon=True).start()
+
     def _on_dbus_ac_event(self, ac_online: bool):
         self._check_ac_transition(ac_online)
 
@@ -1456,6 +1572,7 @@ class NitroPowerWindow(QMainWindow):
         )
         _set_sub(self.epp_btns, epp_key)
         _set_sub(self.aspm_btns, flags["aspm"])
+        _set_sub(self.gtx_btns, flags["gtx_cap_mhz"])
         _set_sub(self.fan_btns, self.hw.fan_mode)
         _set_sub(self.chg_btns, chg_mode)
         bat_lim = chg.get("battery_limiter", -1)
@@ -1543,11 +1660,15 @@ class NitroPowerWindow(QMainWindow):
             self.m_gtx_sub.setText(f"0.0W · ASPM: {flags['aspm']}")
         else:
             t_gtx = f"{gtx['temp_c']}C" if gtx["temp_c"] >= 0 else "--C"
-            rtd3_tag = "Idle (sem _PR3)" if (not gtx_busy and not gtx["rtd3_supported"]) else ("Em carga" if gtx_busy else "Idle")
-            self.m_gtx_sub.setText(f"{t_gtx} · {gtx['util']}% · {rtd3_tag}")
+            cap_v = flags.get("gtx_cap_mhz", 0)
+            cap_tag = f"LOCK {cap_v}MHz" if cap_v > 0 else "FULL"
+            rtd3_tag = "Em carga" if gtx_busy else "Idle"
+            self.m_gtx_sub.setText(f"{t_gtx} · {gtx['util']}% · {cap_tag} · {rtd3_tag}")
 
         self.m_cpu.setText(f"{int(round(cpu_pct))}% · {hz}Hz")
-        self.m_cpu_sub.setText(f"{mhz} MHz · {cores}/6c · {'Boost' if flags['boost'] else 'NoBoost'}")
+        max_ghz = flags.get("cpu_max_khz", 3000000) / 1e6
+        dpm_tag = "200M" if flags["igpu_dpm"] == "low" else ("<=700M" if flags["igpu_dpm"] == "manual" else "AUTO")
+        self.m_cpu_sub.setText(f"{mhz}MHz (teto {max_ghz:.1f}G) · {cores}c · iGPU {dpm_tag}")
 
         if cpu_rpm >= 0:
             self.lbl_rpm.setText(f"VENTOINHAS NITRO 5: CPU {cpu_rpm} RPM · GPU {max(0, gpu_rpm)} RPM")
