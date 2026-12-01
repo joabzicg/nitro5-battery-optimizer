@@ -321,6 +321,9 @@ class ClipSync:
                 kind = header.get("type")
                 if kind == "ping":
                     continue
+                if kind == "log":
+                    log(f"PC log: {header.get('msg', '')}")
+                    continue
                 if kind == "files":
                     if size > MAX_FILES_BYTES:
                         raise ValueError("files too big")

@@ -30,8 +30,12 @@ if ($Install) {
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.IO.Compression, System.IO.Compression.FileSystem
 Add-Type -Namespace ClipSync -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();'
 
+$script:netStream = $null
+
 function Log($m) {
     try { Add-Content -Path $LogFile -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) } catch {}
+    # Mirror to the Ubuntu journal so problems on this side are visible there too
+    if ($script:netStream) { try { Send-Frame $script:netStream @{ type = 'log'; msg = [string]$m } } catch {} }
 }
 
 function Read-Exact($stream, [long]$n) {
@@ -139,7 +143,7 @@ function Send-Local($stream) {
     if (-not $c) { return }
     switch ($c.kind) {
         'text' {
-            Send-Frame $stream @{ type = 'text' } ([Text.Encoding]::UTF8.GetBytes($c.text))
+            Send-Frame $stream @{ type = 'text' } ([Text.Encoding]::UTF8.GetBytes([string]$c.text))
             Log ('-> Ubuntu: texto ({0} caracteres)' -f $c.text.Length)
         }
         'image' {
@@ -218,6 +222,7 @@ while ($true) {
         $client.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::KeepAlive, $true)
         $stream = $client.GetStream()
         Send-Frame $stream @{ type = 'hello'; token = $Token; host = $env:COMPUTERNAME }
+        $script:netStream = $stream
         Log "conectado no Ubuntu ($ServerIP)"
         $script:lastSeq = [ClipSync.Native]::GetClipboardSequenceNumber()
         $lastPing = Get-Date
@@ -236,8 +241,10 @@ while ($true) {
             Start-Sleep -Milliseconds 200
         }
     } catch {
+        $script:netStream = $null
         Log ('desconectado: ' + $_.Exception.Message)
     } finally {
+        $script:netStream = $null
         if ($client) { $client.Close() }
     }
     Start-Sleep -Seconds 3
