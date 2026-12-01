@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, pyqtSignal, QObject
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtGui import (
     QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QAction
 )
@@ -442,7 +443,9 @@ class LinuxHw:
 
     def read_smu(self, force: bool = False) -> dict:
         now = time.monotonic()
-        if force or (now - self._last_smu_ts >= 1.5):
+        # Se Secure Boot lockdown bloqueou /dev/mem, evita spam de sudo a cada 1.5s (recheca a cada 60s)
+        interval = 60.0 if (self._last_smu.get("lockdown") and not self._last_smu.get("available")) else 2.0
+        if force or (now - self._last_smu_ts >= interval):
             self._last_smu_ts = now
             res = run_helper("read-smu")
             if res.get("available") or res.get("lockdown"):
@@ -654,6 +657,9 @@ class BreakdownWidget(QWidget):
 class Signals(QObject):
     status = pyqtSignal(str)
     refresh = pyqtSignal()
+    set_hz = pyqtSignal(int)
+    ac_event = pyqtSignal(bool)
+    resumed = pyqtSignal()
 
 
 class NitroPowerWindow(QMainWindow):
@@ -663,6 +669,9 @@ class NitroPowerWindow(QMainWindow):
         self.sig = Signals()
         self.sig.status.connect(lambda m: self.lbl_status.setText(m))
         self.sig.refresh.connect(self.refresh_tick)
+        self.sig.set_hz.connect(lambda hz: self.hw.set_hz(hz))
+        self.sig.ac_event.connect(self._on_dbus_ac_event)
+        self.sig.resumed.connect(self._on_system_resumed)
 
         self.detect_paused = is_detect_paused()
         self.last_ac: Optional[bool] = None
@@ -702,6 +711,7 @@ class NitroPowerWindow(QMainWindow):
 
         self._build_ui()
         self._setup_tray()
+        self._start_dbus_monitors()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_tick)
@@ -709,7 +719,7 @@ class NitroPowerWindow(QMainWindow):
 
         if start_hidden:
             self.hide()
-        self._apply_boot_preset()
+        self._apply_boot_preset(early_boot=start_hidden)
         self.refresh_tick()
 
     def _card(self) -> QFrame:
@@ -995,19 +1005,96 @@ class NitroPowerWindow(QMainWindow):
         if hasattr(self, "tray_detect_act"):
             self.tray_detect_act.setText("Deteccao: PAUSADA (ativar)" if self.detect_paused else "Deteccao: ON (pausar)")
 
-    def _apply_boot_preset(self):
+    def _start_dbus_monitors(self):
+        """Escuta eventos instantaneos do UPower (plug/desplug tomada) e logind (resume do sleep)."""
+        def _loop():
+            try:
+                from gi.repository import Gio, GLib
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+                def _on_upower(_conn, _sender, _path, _iface, _sig, params):
+                    try:
+                        iface_name, changed, _inv = params.unpack()
+                        if iface_name == "org.freedesktop.UPower" and "OnBattery" in changed:
+                            self.sig.ac_event.emit(not bool(changed["OnBattery"]))
+                        elif iface_name == "org.freedesktop.UPower.Device" and "Online" in changed:
+                            self.sig.ac_event.emit(bool(changed["Online"]))
+                    except Exception:
+                        pass
+
+                def _on_sleep(_conn, _sender, _path, _iface, _sig, params):
+                    try:
+                        (going_to_sleep,) = params.unpack()
+                        if not going_to_sleep:
+                            self.sig.resumed.emit()
+                    except Exception:
+                        pass
+
+                bus.signal_subscribe(
+                    "org.freedesktop.UPower",
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    None,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    _on_upower,
+                )
+                bus.signal_subscribe(
+                    "org.freedesktop.login1",
+                    "org.freedesktop.login1.Manager",
+                    "PrepareForSleep",
+                    "/org/freedesktop/login1",
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    _on_sleep,
+                )
+                GLib.MainLoop().run()
+            except Exception:
+                pass
+
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def _on_dbus_ac_event(self, ac_online: bool):
+        self._check_ac_transition(ac_online)
+
+    def _on_system_resumed(self):
+        if self.detect_paused:
+            return
+        # Espera 1.2s apos acordar do sleep p/ kernel/gsd-power estabilizarem
+        QTimer.singleShot(1200, lambda: self._apply_boot_preset(early_boot=False))
+
+    def _reassert_display(self, hz: int, brightness: int, apply_brightness: bool):
+        # Garante que gsd-power / Mutter nao sobrescrevam Hz e brilho apos plugar/desplugar AC
+        self.sig.set_hz.emit(hz)
+        if apply_brightness:
+            threading.Thread(target=lambda: run_helper("set-brightness", brightness), daemon=True).start()
+
+    def _apply_boot_preset(self, early_boot: bool = False):
         if self.detect_paused:
             return
         def _w():
+            if early_boot:
+                time.sleep(2.0)  # aguarda GNOME Shell / gsd-power terminarem login
             bat = self.hw.read_battery()
+            self.last_ac = bat["ac"]
             cur = get_saved_mode()
+            target = None
             if bat["ac"]:
-                self.hw.apply_preset(PRESETS[4], lock_manual=True)
+                target = PRESETS[4]
+                self.ac_auto_monstro = True
+                self.hw.apply_preset(target, lock_manual=True)
             elif cur != "auto" and cur != "custom":
                 if cur in ("monstro", "desempenho"):
                     cur = "eco_agil"
-                found = next((x for x in PRESETS if x.key == cur), PRESETS[1])
-                self.hw.apply_preset(found, lock_manual=True)
+                target = next((x for x in PRESETS if x.key == cur), PRESETS[1])
+                self.hw.apply_preset(target, lock_manual=True)
+            else:
+                target = PRESETS[1]
+                self.hw.apply_preset(target, lock_manual=False, apply_brightness=False)
+            if target:
+                self.sig.set_hz.emit(target.hz)
+                time.sleep(1.5)
+                self._reassert_display(target.hz, target.brightness, apply_brightness=(cur != "auto" or bat["ac"]))
             self.sig.refresh.emit()
         threading.Thread(target=_w, daemon=True).start()
 
@@ -1029,7 +1116,7 @@ class NitroPowerWindow(QMainWindow):
             self.trigger_mode("monstro", "MONSTRO (AC AUTO)", from_ac=True)
         else:
             cur = get_saved_mode()
-            if self.ac_auto_monstro or cur in ("monstro", "desempenho"):
+            if self.ac_auto_monstro or cur in ("monstro", "desempenho", "auto"):
                 self.ac_auto_monstro = False
                 back = self.pre_ac_mode or "eco_agil"
                 if back == "auto":
@@ -1054,12 +1141,23 @@ class NitroPowerWindow(QMainWindow):
         self.lbl_status.setText(f"Aplicando modo {label}...")
         def _w():
             t0 = time.monotonic()
+            target = None
+            apply_br = True
             if key == "auto":
+                bat = self.hw.read_battery()
+                target = PRESETS[4] if bat["ac"] else PRESETS[1]
+                apply_br = False
                 self.hw.apply_auto()
             else:
-                p = next((x for x in PRESETS if x.key == key), None)
-                if p:
-                    self.hw.apply_preset(p, lock_manual=True)
+                target = next((x for x in PRESETS if x.key == key), None)
+                if target:
+                    self.hw.apply_preset(target, lock_manual=True)
+            if target:
+                self.sig.set_hz.emit(target.hz)
+                if from_ac:
+                    # Re-aplica Hz e brilho 1.2s depois para vencer corrida com gsd-power!
+                    time.sleep(1.2)
+                    self._reassert_display(target.hz, target.brightness, apply_brightness=apply_br)
             ms = int((time.monotonic() - t0) * 1000)
             self.sig.status.emit(f"Modo {label} aplicado em {ms} ms!")
             self.sig.refresh.emit()
@@ -1081,9 +1179,9 @@ class NitroPowerWindow(QMainWindow):
         self.tray.setToolTip(f"Nitro Power | {w_lbl} | Bat {bat['pct']}% | GTX {gtx_str}")
 
         if not self.isVisible() or self.isMinimized():
-            self.timer.setInterval(3000)
+            self.timer.setInterval(1000)
             return
-        self.timer.setInterval(850)
+        self.timer.setInterval(1000)
 
         cpu_pct, mhz, cores = self.hw.read_cpu()
         temp_c, cpu_rpm, gpu_rpm = self.hw.read_temp_and_fans()
@@ -1228,7 +1326,36 @@ def main():
         app.setWindowIcon(QIcon(ICON_PATH))
     app.setQuitOnLastWindowClosed(False)
     hidden = "--tray" in sys.argv
+
+    # Instancia unica: abrir o atalho no menu apenas traz a janela existente pra frente!
+    sock_name = "nitro-power-linux-single-instance"
+    probe = QLocalSocket()
+    probe.connectToServer(sock_name)
+    if probe.waitForConnected(250):
+        probe.write(b"tray" if hidden else b"show")
+        probe.flush()
+        probe.waitForBytesWritten(250)
+        probe.disconnectFromServer()
+        sys.exit(0)
+
+    QLocalServer.removeServer(sock_name)
+    server = QLocalServer()
+    server.listen(sock_name)
+
     win = NitroPowerWindow(start_hidden=hidden)
+
+    def _on_new_conn():
+        client = server.nextPendingConnection()
+        if not client:
+            return
+        client.waitForReadyRead(200)
+        cmd = bytes(client.readAll()).decode("utf-8", errors="ignore").strip()
+        client.disconnectFromServer()
+        if cmd != "tray":
+            win.show_window()
+
+    server.newConnection.connect(_on_new_conn)
+
     if not hidden:
         win.show()
     sys.exit(app.exec())
