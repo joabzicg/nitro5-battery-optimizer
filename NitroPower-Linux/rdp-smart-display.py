@@ -37,6 +37,7 @@ from gi.repository import Gio, GLib
 
 SOCK_PATH = f"/run/user/{os.getuid()}/rdp-smart-display.sock"
 LOG_FILE = "/tmp/rdp-smart-display.log"
+PORTAL_TOKEN = os.path.expanduser("~/.config/sunshine/portal_token")
 EDID_PATH = "/lib/firmware/edid/moonlight.bin"
 EDID_PARAM = "/sys/module/drm/parameters/edid_firmware"
 HDMI_CARD = "/dev/dri/card2"
@@ -44,6 +45,37 @@ HDMI_CONN_NAME = "HDMI-A-1"
 HDMI_STATUS_PATH = "/sys/class/drm/card2-HDMI-A-1/status"
 HDMI_MODES_PATH = "/sys/class/drm/card2-HDMI-A-1/modes"
 EDP_DPMS_PATH = "/sys/class/drm/card1-eDP-1/dpms"
+
+
+def portal_token_has_hdmi() -> bool:
+    """Returns True if Sunshine's saved portal_token is authorized for our virtual HDMI-1 (NTR:0x5150)."""
+    if not os.path.exists(PORTAL_TOKEN):
+        return False
+    try:
+        tok = open(PORTAL_TOKEN, "r", encoding="utf-8").read().strip()
+        if not tok:
+            return False
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        ps = Gio.DBusProxy.new_sync(
+            bus, Gio.DBusProxyFlags.NONE, None,
+            "org.freedesktop.impl.portal.PermissionStore",
+            "/org/freedesktop/impl/portal/PermissionStore",
+            "org.freedesktop.impl.portal.PermissionStore",
+            None,
+        )
+        for table in ("remote-desktop", "screencast"):
+            try:
+                res = ps.call_sync(
+                    "Lookup", GLib.Variant("(ss)", (table, tok)),
+                    Gio.DBusCallFlags.NONE, 1000, None,
+                )
+                if "NTR:" in str(res.unpack()):
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
 
 
 def log(msg: str):
@@ -107,7 +139,16 @@ def make_dtd(w: int, h: int, fps: int) -> bytes:
         pclk_khz = int(round((w + hb) * (h + vb) * fps / 1000.0))
         if pclk_khz <= 590000 or fps <= 60:
             break
-        fps = 100 if fps > 100 else (75 if fps > 75 else 60)
+        if fps > 144:
+            fps = 144
+        elif fps > 120:
+            fps = 120
+        elif fps > 100:
+            fps = 100
+        elif fps > 75:
+            fps = 75
+        else:
+            fps = 60
 
     vso, vsw = 3, 5
     pclk_10khz = min(65535, pclk_khz // 10)
@@ -360,6 +401,21 @@ class SmartDisplayDaemon:
             log(f"ApplyMonitorsConfig(only_edp) err: {e}")
             return False
 
+    def _wait_hdmi_token_then_blank(self):
+        log("Waiting for 1-time GNOME portal authorization of virtual HDMI-1 (NTR)...")
+        for _ in range(180):
+            if not self.sunshine_active:
+                return
+            if portal_token_has_hdmi():
+                log("HDMI-1 portal_token saved! Turning eDP-1 OFF and engaging exact host resolution.")
+                with self.lock:
+                    if self.sunshine_active and self.mode != "remote":
+                        if self._apply_only_hdmi(self.req_w, self.req_h, self.req_fps):
+                            self.mode = "remote"
+                            self.last_switch_ts = time.monotonic()
+                return
+            time.sleep(0.5)
+
     def handle_start(self, w: int, h: int, fps: int):
         with self.lock:
             self.req_w, self.req_h, self.req_fps = w, h, fps
@@ -367,7 +423,16 @@ class SmartDisplayDaemon:
             self._ensure_abnt2()
             log(f"START Moonlight session: exact host resolution {w}x{h}@{fps}")
             hdmi = self._plug_virtual_hdmi(w, h, fps)
-            if hdmi and self._apply_only_hdmi(w, h, fps):
+            if not hdmi:
+                self.mode = "local"
+                return "ERR_HDMI"
+            if not portal_token_has_hdmi():
+                # Keep eDP-1 visible so user sees the 1-time Share dialog and picks the 27" virtual monitor!
+                self._apply_mirror_1080p()
+                self.mode = "local"
+                threading.Thread(target=self._wait_hdmi_token_then_blank, daemon=True).start()
+                return "OK_WAIT_PORTAL"
+            if self._apply_only_hdmi(w, h, fps):
                 self.mode = "remote"
                 self.last_switch_ts = time.monotonic()
                 return "OK_HDMI"
@@ -450,9 +515,31 @@ class SmartDisplayDaemon:
                     resp = self.handle_focus_remote()
                 elif parts[0] == "STOP":
                     resp = self.handle_stop()
+                elif parts[0] == "PAIR_HDMI":
+                    def _pair_bg():
+                        with self.lock:
+                            self._plug_virtual_hdmi(2560, 1440, 144)
+                            self._apply_mirror_1080p()
+                        for _ in range(120):
+                            if self.sunshine_active:
+                                return
+                            if portal_token_has_hdmi():
+                                log("1-time HDMI-1 pairing complete! Unplugging software HDMI until Moonlight connects.")
+                                with self.lock:
+                                    if not self.sunshine_active:
+                                        self._apply_only_edp()
+                                        self._unplug_virtual_hdmi()
+                                return
+                            time.sleep(0.5)
+                        with self.lock:
+                            if not self.sunshine_active:
+                                self._apply_only_edp()
+                                self._unplug_virtual_hdmi()
+                    threading.Thread(target=_pair_bg, daemon=True).start()
+                    resp = "PAIRING_STARTED"
                 elif parts[0] == "STATUS":
                     dpms = open(EDP_DPMS_PATH).read().strip() if os.path.exists(EDP_DPMS_PATH) else "?"
-                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms}"
+                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms} hdmi_token={portal_token_has_hdmi()}"
                 else:
                     resp = f"UNKNOWN:{raw}"
                 try:
