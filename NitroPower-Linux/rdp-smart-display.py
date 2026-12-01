@@ -14,6 +14,7 @@ How it works (100% kernel DRM/KMS, ZERO PipeWire loops, ZERO portal popups, ZERO
     probes `card2` via `libdrm` (`drmModeGetConnector`, ~5ms), and triggers udev hotplug (~0.17s total!).
   - Calls Mutter `ApplyMonitorsConfig` -> ONLY `HDMI-1` at `W x H @ FPS` (`eDP-1` DPMS Off = 100% PITCH BLACK!).
   - Locks keyboard layout to ABNT2 (`br`).
+  - Sunshine captures HDMI-1 with `capture = kms` + `encoder = nvenc` (GTX 1650, card2): no portal, no Share dialog.
 - Laptop Physical Touchpad touched (`WAKE_LOCAL`):
   - Calls `ApplyMonitorsConfig` -> MIRRORED `['eDP-1', 'HDMI-1']` at `1920x1080@144Hz`.
   - Laptop screen lights up immediately at native `1920x1080@144Hz` while `HDMI-1` stays alive so
@@ -37,7 +38,6 @@ from gi.repository import Gio, GLib
 
 SOCK_PATH = f"/run/user/{os.getuid()}/rdp-smart-display.sock"
 LOG_FILE = "/tmp/rdp-smart-display.log"
-PORTAL_TOKEN = os.path.expanduser("~/.config/sunshine/portal_token")
 EDID_PATH = "/lib/firmware/edid/moonlight.bin"
 EDID_PARAM = "/sys/module/drm/parameters/edid_firmware"
 HDMI_CARD = "/dev/dri/card2"
@@ -45,37 +45,6 @@ HDMI_CONN_NAME = "HDMI-A-1"
 HDMI_STATUS_PATH = "/sys/class/drm/card2-HDMI-A-1/status"
 HDMI_MODES_PATH = "/sys/class/drm/card2-HDMI-A-1/modes"
 EDP_DPMS_PATH = "/sys/class/drm/card1-eDP-1/dpms"
-
-
-def portal_token_has_hdmi() -> bool:
-    """Returns True if Sunshine's saved portal_token is authorized for our virtual HDMI-1 (NTR:0x5150)."""
-    if not os.path.exists(PORTAL_TOKEN):
-        return False
-    try:
-        tok = open(PORTAL_TOKEN, "r", encoding="utf-8").read().strip()
-        if not tok:
-            return False
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        ps = Gio.DBusProxy.new_sync(
-            bus, Gio.DBusProxyFlags.NONE, None,
-            "org.freedesktop.impl.portal.PermissionStore",
-            "/org/freedesktop/impl/portal/PermissionStore",
-            "org.freedesktop.impl.portal.PermissionStore",
-            None,
-        )
-        for table in ("remote-desktop", "screencast"):
-            try:
-                res = ps.call_sync(
-                    "Lookup", GLib.Variant("(ss)", (table, tok)),
-                    Gio.DBusCallFlags.NONE, 1000, None,
-                )
-                if "NTR:" in str(res.unpack()):
-                    return True
-            except Exception:
-                pass
-    except Exception:
-        pass
-    return False
 
 
 def log(msg: str):
@@ -287,26 +256,25 @@ class SmartDisplayDaemon:
         subprocess.run(["sudo", "-n", "mkdir", "-p", "/lib/firmware/edid"], capture_output=True, timeout=3)
         sudo_write_bytes(EDID_PATH, edid_bytes)
 
-        # Reset to detect first so EDID reloads cleanly if resolution changed
-        sudo_write_bytes(HDMI_STATUS_PATH, b"detect\n")
         sudo_write_bytes(EDID_PARAM, f"{HDMI_CONN_NAME}:edid/moonlight.bin".encode())
-        sudo_write_bytes(HDMI_STATUS_PATH, b"on\n")
-        probe_drm_card(HDMI_CARD)
-        subprocess.run(
-            ["sudo", "-n", "udevadm", "trigger", "--action=change", "--subsystem-match=drm", "--sysname-match=card2"],
-            capture_output=True, timeout=3,
-        )
 
+        # Forced off -> on always emits a real HOTPLUG uevent; "detect" -> "on" sometimes
+        # leaves Mutter without the monitor, so retry the toggle until Mutter lists HDMI-1.
         t0 = time.monotonic()
-        while (time.monotonic() - t0) < 3.5:
-            st = self._get_state()
-            if st:
-                _, mons, _, _ = st
-                for m in mons:
-                    if m[0][0].startswith("HDMI") and m[1]:
-                        log(f"Software HDMI plugged ({m[0][0]}) in {time.monotonic() - t0:.2f}s -> {[md[0] for md in m[1][:4]]}")
-                        return m[0][0]
-            time.sleep(0.08)
+        for attempt in range(4):
+            sudo_write_bytes(HDMI_STATUS_PATH, b"off\n")
+            time.sleep(0.15)
+            sudo_write_bytes(HDMI_STATUS_PATH, b"on\n")
+            t1 = time.monotonic()
+            while (time.monotonic() - t1) < 1.2:
+                st = self._get_state()
+                if st:
+                    _, mons, _, _ = st
+                    for m in mons:
+                        if m[0][0].startswith("HDMI") and m[1]:
+                            log(f"Software HDMI plugged ({m[0][0]}) in {time.monotonic() - t0:.2f}s (try {attempt + 1}) -> {[md[0] for md in m[1][:4]]}")
+                            return m[0][0]
+                time.sleep(0.08)
         log("Timed out waiting for software HDMI hotplug in Mutter")
         return None
 
@@ -405,21 +373,6 @@ class SmartDisplayDaemon:
             log(f"ApplyMonitorsConfig(only_edp) err: {e}")
             return False
 
-    def _wait_hdmi_token_then_blank(self):
-        log("Waiting for 1-time GNOME portal authorization of virtual HDMI-1 (NTR)...")
-        for _ in range(180):
-            if not self.sunshine_active:
-                return
-            if portal_token_has_hdmi():
-                log("HDMI-1 portal_token saved! Turning eDP-1 OFF and engaging exact host resolution.")
-                with self.lock:
-                    if self.sunshine_active and self.mode != "remote":
-                        if self._apply_only_hdmi(self.req_w, self.req_h, self.req_fps):
-                            self.mode = "remote"
-                            self.last_switch_ts = time.monotonic()
-                return
-            time.sleep(0.5)
-
     def handle_start(self, w: int, h: int, fps: int):
         with self.lock:
             self.req_w, self.req_h, self.req_fps = w, h, fps
@@ -430,12 +383,6 @@ class SmartDisplayDaemon:
             if not hdmi:
                 self.mode = "local"
                 return "ERR_HDMI"
-            if not portal_token_has_hdmi():
-                # Keep eDP-1 visible so user sees the 1-time Share dialog and picks the 27" virtual monitor!
-                self._apply_mirror_1080p()
-                self.mode = "local"
-                threading.Thread(target=self._wait_hdmi_token_then_blank, daemon=True).start()
-                return "OK_WAIT_PORTAL"
             if self._apply_only_hdmi(w, h, fps):
                 self.mode = "remote"
                 self.last_switch_ts = time.monotonic()
@@ -519,31 +466,9 @@ class SmartDisplayDaemon:
                     resp = self.handle_focus_remote()
                 elif parts[0] == "STOP":
                     resp = self.handle_stop()
-                elif parts[0] == "PAIR_HDMI":
-                    def _pair_bg():
-                        with self.lock:
-                            self._plug_virtual_hdmi(2560, 1440, 120)
-                            self._apply_mirror_1080p()
-                        for _ in range(120):
-                            if self.sunshine_active:
-                                return
-                            if portal_token_has_hdmi():
-                                log("1-time HDMI-1 pairing complete! Unplugging software HDMI until Moonlight connects.")
-                                with self.lock:
-                                    if not self.sunshine_active:
-                                        self._apply_only_edp()
-                                        self._unplug_virtual_hdmi()
-                                return
-                            time.sleep(0.5)
-                        with self.lock:
-                            if not self.sunshine_active:
-                                self._apply_only_edp()
-                                self._unplug_virtual_hdmi()
-                    threading.Thread(target=_pair_bg, daemon=True).start()
-                    resp = "PAIRING_STARTED"
                 elif parts[0] == "STATUS":
                     dpms = open(EDP_DPMS_PATH).read().strip() if os.path.exists(EDP_DPMS_PATH) else "?"
-                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms} hdmi_token={portal_token_has_hdmi()}"
+                    resp = f"sunshine={self.sunshine_active} mode={self.mode} res={self.req_w}x{self.req_h}@{self.req_fps} eDP_dpms={dpms}"
                 else:
                     resp = f"UNKNOWN:{raw}"
                 try:
