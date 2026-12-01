@@ -216,10 +216,15 @@ def cmd_set_platform(nvme_eco: int, wifi_eco: int, usb_eco: int):
                 timeout=3,
             )
 
-    # 3. USB autosuspend
+    # 3. USB autosuspend (NUNCA suspender mouses/teclados HID classe 03!)
     usb_ctrl = "auto" if usb_eco else "on"
     for p in glob.glob("/sys/bus/usb/devices/*/power/control"):
-        write_sysfs(p, usb_ctrl)
+        dev_dir = os.path.dirname(os.path.dirname(p))
+        is_hid = any(
+            read_sysfs(cls_p) == "03"
+            for cls_p in glob.glob(os.path.join(dev_dir, "*:*/bInterfaceClass"))
+        )
+        write_sysfs(p, "on" if is_hid else usb_ctrl)
 
     print(json.dumps({"ok": True, "nvme_eco": bool(nvme_eco), "wifi_eco": bool(wifi_eco), "usb_eco": bool(usb_eco)}))
 
