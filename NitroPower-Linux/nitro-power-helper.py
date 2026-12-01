@@ -654,6 +654,12 @@ def _fix_nvidia_rtd3_linux7() -> dict:
     'Runtime D3 status: Not supported'. Refazer unbind/bind em contexto userspace
     antes do display-manager restaura D3cold (0.0W) nativo na GTX 1650!"""
     res = {"removed_nv_audio": False, "rebound": False, "rtd3_enabled": False}
+    # Espera o udev terminar 71-nvidia.rules antes de mexer nos modulos (zero race!)
+    try:
+        subprocess.run(["udevadm", "settle", "--timeout=8"], capture_output=True, timeout=10)
+    except Exception:
+        pass
+
     # 1) Remove 0000:01:00.1 (NVIDIA HDMI Audio 10de:10fa), igual auto-energia.ps1 do Win11
     nv_aud = "/sys/bus/pci/devices/0000:01:00.1/remove"
     if os.path.exists(nv_aud):
@@ -665,6 +671,7 @@ def _fix_nvidia_rtd3_linux7() -> dict:
             break
         time.sleep(0.2)
     if not os.path.exists(pwr_p):
+        sys.stderr.write("[rtd3-fix] /proc/driver/nvidia/.../power nao encontrado\n")
         return res
 
     txt = read_sysfs(pwr_p)
@@ -672,6 +679,7 @@ def _fix_nvidia_rtd3_linux7() -> dict:
         write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
         write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
         res["rtd3_enabled"] = True
+        sys.stderr.write("[rtd3-fix] RTD3 ja estava Enabled\n")
         return res
 
     if "Not supported" not in txt:
@@ -679,21 +687,34 @@ def _fix_nvidia_rtd3_linux7() -> dict:
 
     # Para nvidia-persistenced se o udev ja tiver subido
     subprocess.run(["systemctl", "stop", "nvidia-persistenced.service"], capture_output=True, timeout=5)
-    # Descarrega modulos dependentes antes do unbind
-    for _ in range(5):
+    # Descarrega modulos dependentes na ordem exata (drm -> modeset -> uvm) antes do unbind
+    for attempt in range(8):
         r = subprocess.run(
             ["modprobe", "-r", "nvidia_drm", "nvidia_modeset", "nvidia_uvm"],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True, text=True, timeout=10,
         )
         if r.returncode == 0:
             break
-        time.sleep(0.3)
+        sys.stderr.write(f"[rtd3-fix] modprobe -r attempt {attempt+1} rc={r.returncode}: {r.stderr.strip()}\n")
+        time.sleep(0.4)
 
-    unbind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/unbind", "0000:01:00.0")
+    unbind_ok = False
+    try:
+        with open("/sys/bus/pci/drivers/nvidia/unbind", "w", encoding="utf-8") as f:
+            f.write("0000:01:00.0")
+        unbind_ok = True
+    except OSError as e:
+        sys.stderr.write(f"[rtd3-fix] unbind erro: {e}\n")
+
     if unbind_ok:
         time.sleep(0.4)
-        bind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/bind", "0000:01:00.0")
-        if not bind_ok:
+        bind_ok = False
+        try:
+            with open("/sys/bus/pci/drivers/nvidia/bind", "w", encoding="utf-8") as f:
+                f.write("0000:01:00.0")
+            bind_ok = True
+        except OSError as e:
+            sys.stderr.write(f"[rtd3-fix] bind erro: {e}, tentando rescan...\n")
             write_sysfs("/sys/bus/pci/rescan", "1")
             time.sleep(0.5)
             bind_ok = write_sysfs("/sys/bus/pci/drivers/nvidia/bind", "0000:01:00.0")
@@ -701,8 +722,8 @@ def _fix_nvidia_rtd3_linux7() -> dict:
         time.sleep(0.4)
 
     # Recarrega nvidia_drm (traz nvidia_modeset) e nvidia_uvm para GDM/Wayland/Sunshine
-    subprocess.run(["modprobe", "nvidia_drm"], capture_output=True, timeout=10)
-    subprocess.run(["modprobe", "nvidia_uvm"], capture_output=True, timeout=10)
+    subprocess.run(["modprobe", "nvidia_drm"], capture_output=True, timeout=15)
+    subprocess.run(["modprobe", "nvidia_uvm"], capture_output=True, timeout=15)
     # Remove audio novamente caso rescan tenha recriado
     if os.path.exists(nv_aud):
         write_sysfs(nv_aud, "1")
@@ -710,6 +731,8 @@ def _fix_nvidia_rtd3_linux7() -> dict:
     write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
     txt2 = read_sysfs(pwr_p)
     res["rtd3_enabled"] = ("Runtime D3 status:" in txt2 and "Enabled" in txt2)
+    first_ln = txt2.splitlines()[0] if txt2 else "?"
+    sys.stderr.write(f"[rtd3-fix] concluido: rebound={res['rebound']} status='{first_ln}'\n")
     return res
 
 
@@ -864,28 +887,31 @@ def _apply_gtx_cap(max_mhz: int) -> dict:
     cap = max(300, min(1785, int(max_mhz))) if max_mhz > 0 else 0
 
     if nvsmi:
-        if rtd3 and cap == 300:
-            # Em RTD3 + ECO: NAO acorda a GPU se ja estiver suspended ou com usage=0!
-            rt_st = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
-            rt_use = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_usage")
-            if rt_st != "suspended" and rt_use != "0":
-                subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=4)
-                subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
-        else:
-            pm_q = subprocess.run(
-                [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
-                capture_output=True, text=True, timeout=4,
-            )
-            if not rtd3 and "Enabled" not in (pm_q.stdout or ""):
-                subprocess.run([nvsmi, "-pm", "1"], capture_output=True, text=True, timeout=5)
-            elif rtd3 and "Enabled" in (pm_q.stdout or ""):
-                subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=4)
-            if cap > 0:
-                r = subprocess.run([nvsmi, "-lgc", f"300,{cap}"], capture_output=True, text=True, timeout=4)
-                ok = r.returncode == 0
+        try:
+            if rtd3 and cap == 300:
+                # Em RTD3 + ECO: NAO acorda a GPU se ja estiver suspended ou com usage=0!
+                rt_st = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
+                rt_use = read_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/runtime_usage")
+                if rt_st != "suspended" and rt_use != "0":
+                    subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=8)
+                    subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=8)
             else:
-                r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=4)
-                ok = r.returncode == 0
+                pm_q = subprocess.run(
+                    [nvsmi, "--query-gpu=persistence_mode", "--format=csv,noheader"],
+                    capture_output=True, text=True, timeout=8,
+                )
+                if not rtd3 and "Enabled" not in (pm_q.stdout or ""):
+                    subprocess.run([nvsmi, "-pm", "1"], capture_output=True, text=True, timeout=8)
+                elif rtd3 and "Enabled" in (pm_q.stdout or ""):
+                    subprocess.run([nvsmi, "-pm", "0"], capture_output=True, text=True, timeout=8)
+                if cap > 0:
+                    r = subprocess.run([nvsmi, "-lgc", f"300,{cap}"], capture_output=True, text=True, timeout=8)
+                    ok = r.returncode == 0
+                else:
+                    r = subprocess.run([nvsmi, "-rgc"], capture_output=True, text=True, timeout=8)
+                    ok = r.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            ok = False
     else:
         ok = False
     try:
