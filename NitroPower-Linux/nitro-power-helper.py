@@ -649,7 +649,7 @@ BOOT_ECO_AGIL_SPEC = {
 BOOT_MONSTRO_SPEC = {
     "cores": 6, "boost": True, "epp": "performance", "cpu_min_khz": 3000000, "cpu_max_khz": 3000000,
     "aspm": "performance", "nvme_eco": False, "usb_eco": False,
-    "igpu_dpm": "high", "abm": 0, "gtx_cap_mhz": 0,
+    "igpu_dpm": "auto", "abm": 0, "gtx_cap_mhz": 0,
     "stapm_w": 60, "fast_w": 68, "tctl_c": 95, "tdc_a": 80, "edc_a": 120, "power_saving": False,
 }
 

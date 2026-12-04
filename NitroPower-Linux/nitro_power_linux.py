@@ -93,7 +93,7 @@ PRESETS: List[Preset] = [
     Preset("eco_agil", "ECO AGIL", "9W · 1.7GHz · GTX300", 9, 9, 72, 24, 32, True, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver", 1700000, "cap700", 3, 300),
     Preset("equilibrado", "EQUILIBRADO", "25W · 3GHz · GTX1200", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced", 3000000, "auto", 1, 1200),
     Preset("desempenho", "DESEMPENHO", "55W · 6c · GTX FULL", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
-    Preset("monstro", "MONSTRO", "60W · FREQ MAX · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "high", 0, 0),
+    Preset("monstro", "MONSTRO", "60W · FREQ MAX · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
 ]
 
 
