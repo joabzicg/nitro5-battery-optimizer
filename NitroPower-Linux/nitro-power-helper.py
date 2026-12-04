@@ -635,17 +635,51 @@ def _is_ac_online() -> bool:
 
 
 BOOT_ECO_ULTRA_SPEC = {
-    "cores": 4, "boost": False, "epp": "power", "cpu_max_khz": 1400000,
+    "cores": 4, "boost": False, "epp": "power", "cpu_min_khz": 1400000, "cpu_max_khz": 1400000,
     "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
     "igpu_dpm": "low", "abm": 4, "gtx_cap_mhz": 300,
     "stapm_w": 7, "fast_w": 8, "tctl_c": 68, "tdc_a": 22, "edc_a": 30, "power_saving": True,
 }
 BOOT_ECO_AGIL_SPEC = {
-    "cores": 4, "boost": False, "epp": "balance_power", "cpu_max_khz": 1700000,
+    "cores": 4, "boost": False, "epp": "balance_power", "cpu_min_khz": 1400000, "cpu_max_khz": 1700000,
     "aspm": "powersupersave", "nvme_eco": True, "usb_eco": True,
     "igpu_dpm": "cap700", "abm": 3, "gtx_cap_mhz": 300,
     "stapm_w": 9, "fast_w": 9, "tctl_c": 72, "tdc_a": 24, "edc_a": 32, "power_saving": True,
 }
+BOOT_MONSTRO_SPEC = {
+    "cores": 6, "boost": True, "epp": "performance", "cpu_min_khz": 3000000, "cpu_max_khz": 3000000,
+    "aspm": "performance", "nvme_eco": False, "usb_eco": False,
+    "igpu_dpm": "high", "abm": 0, "gtx_cap_mhz": 0,
+    "stapm_w": 60, "fast_w": 68, "tctl_c": 95, "tdc_a": 80, "edc_a": 120, "power_saving": False,
+}
+
+
+def _charger_mode_active() -> str:
+    pid = _keeper_pid_alive()
+    if pid > 0 and os.path.exists(CHARGER_STATE_FILE):
+        try:
+            return json.loads(read_sysfs(CHARGER_STATE_FILE) or "{}").get("mode", "off")
+        except Exception:
+            pass
+    return "off"
+
+
+def cmd_on_ac_change():
+    """Chamado pela regra udev no exato instante em que o adaptador AC e plugado:
+    se AC online e NAO estiver no modo Power Bank/Bypass, dispara MONSTRO (frequencia maxima em tudo)."""
+    ac_online = _is_ac_online()
+    if not ac_online:
+        print(json.dumps({"ok": True, "ac": False, "action": "none"}))
+        return
+    if read_sysfs("/home/joab/.local/share/nitro-power/detect-paused.txt") == "1":
+        print(json.dumps({"ok": True, "ac": True, "action": "paused"}))
+        return
+    chg_mode = _charger_mode_active()
+    if chg_mode != "off":
+        print(json.dumps({"ok": True, "ac": True, "action": "powerbank_keep_eco", "charger_mode": chg_mode}))
+        return
+    hw = _enforce_hw_dict(BOOT_MONSTRO_SPEC)
+    print(json.dumps({"ok": True, "ac": True, "action": "monstro", "hw": hw}))
 
 
 def _fix_nvidia_rtd3_linux7() -> dict:
@@ -760,6 +794,11 @@ def cmd_boot_guard(threshold_pct: int = 12):
             hw = _enforce_hw_dict(spec)
             print(json.dumps({"ok": True, "triggered": False, "early_eco": True, "bat_pct": cap, "rtd3_fix": rtd3_fix, "hw": hw}))
             return
+        # Se ligou NO ADAPTADOR AC (sem Power Bank/Bypass): ja nasce no MONSTRO (frequencia maxima em tudo!)
+        if _charger_mode_active() == "off":
+            hw = _enforce_hw_dict(BOOT_MONSTRO_SPEC)
+            print(json.dumps({"ok": True, "triggered": False, "early_monstro": True, "ac": True, "bat_pct": cap, "rtd3_fix": rtd3_fix, "hw": hw}))
+            return
         print(json.dumps({"ok": True, "triggered": False, "early_eco": False, "ac": True, "bat_pct": cap, "rtd3_fix": rtd3_fix}))
         return
 
@@ -821,15 +860,23 @@ def cmd_read_rapl():
 GTX_LOCK_STATE_FILE = "/run/nitro-power-gtx-cap"
 
 
-def _apply_cpu_max_freq(max_khz: int) -> int:
-    """Aplica teto real de frequencia em TODOS os threads online (acpi-cpufreq exige todos)."""
+def _apply_cpu_max_freq(max_khz: int, min_khz: int = 1400000) -> int:
+    """Aplica piso e teto reais de frequencia em TODOS os threads online (acpi-cpufreq exige todos)."""
     max_khz = max(1400000, min(3000000, int(max_khz)))
+    min_khz = max(1400000, min(max_khz, int(min_khz)))
     for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq")):
         cpu_dir = os.path.dirname(os.path.dirname(p))
         on_p = os.path.join(cpu_dir, "online")
         if os.path.exists(on_p) and read_sysfs(on_p) == "0":
             continue
-        write_sysfs(p, str(max_khz))
+        min_p = os.path.join(cpu_dir, "cpufreq", "scaling_min_freq")
+        # Ordem segura: reduz min antes de reduzir max; sobe max antes de subir min
+        if min_khz < max_khz:
+            write_sysfs(min_p, str(min_khz))
+            write_sysfs(p, str(max_khz))
+        else:
+            write_sysfs(p, str(max_khz))
+            write_sysfs(min_p, str(min_khz))
     v = read_sysfs("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
     return int(v) if v.isdigit() else max_khz
 
@@ -880,11 +927,12 @@ def _apply_gtx_cap(max_mhz: int) -> dict:
     # Remove Funcao 1 fantasma (NVIDIA HDMI Audio 10de:10fa) se reapareceu
     if os.path.exists("/sys/bus/pci/devices/0000:01:00.1/remove"):
         write_sysfs("/sys/bus/pci/devices/0000:01:00.1/remove", "1")
-    write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", "auto")
-    write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", "auto")
+    cap = max(300, min(1785, int(max_mhz))) if max_mhz > 0 else 0
+    gtx_pm = "on" if cap == 0 else "auto"
+    write_sysfs("/sys/bus/pci/devices/0000:01:00.0/power/control", gtx_pm)
+    write_sysfs("/sys/bus/pci/devices/0000:00:01.1/power/control", gtx_pm)
     ok = True
     rtd3 = _nvidia_rtd3_enabled()
-    cap = max(300, min(1785, int(max_mhz))) if max_mhz > 0 else 0
 
     if nvsmi:
         try:
@@ -974,7 +1022,11 @@ def _enforce_hw_dict(spec: dict) -> dict:
         write_sysfs(p, gov)
     for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
         write_sysfs(p, epp)
-    actual_max_khz = _apply_cpu_max_freq(int(spec.get("cpu_max_khz", 3000000)))
+    default_min = 3000000 if (epp == "performance" and int(spec.get("stapm_w", 25)) >= 55) else 1400000
+    actual_max_khz = _apply_cpu_max_freq(
+        int(spec.get("cpu_max_khz", 3000000)),
+        int(spec.get("cpu_min_khz", default_min)),
+    )
 
     # 3) ASPM + PCIe Runtime PM REAL (ambos NVMe, Ethernet Killer E2600, xHCI, ACP, Data Fabric)
     #    + tunables de kernel (nmi_watchdog, dirty_writeback, laptop_mode) + audio/Wi-Fi inteligente
@@ -992,7 +1044,7 @@ def _enforce_hw_dict(spec: dict) -> dict:
         if bdf == "0000:06:00.0":  # nunca suspende amdgpu principal
             continue
         if bdf in ("0000:01:00.0", "0000:01:00.1"):
-            write_sysfs(os.path.join(d, "power/control"), "auto")
+            write_sysfs(os.path.join(d, "power/control"), "auto" if is_eco else "on")
             continue
         write_sysfs(os.path.join(d, "power/control"), pci_ctrl)
 
@@ -1109,6 +1161,8 @@ def main():
     elif cmd == "boot-guard":
         th = int(sys.argv[2]) if len(sys.argv) >= 3 else 12
         cmd_boot_guard(th)
+    elif cmd == "on-ac-change":
+        cmd_on_ac_change()
     elif cmd == "clear-ask-source":
         cmd_clear_ask_source()
     elif cmd == "apply-smu" and len(sys.argv) >= 8:

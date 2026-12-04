@@ -93,7 +93,7 @@ PRESETS: List[Preset] = [
     Preset("eco_agil", "ECO AGIL", "9W · 1.7GHz · GTX300", 9, 9, 72, 24, 32, True, 60, 20, 4, False, "balance_power", "powersupersave", True, False, True, "power-saver", 1700000, "cap700", 3, 300),
     Preset("equilibrado", "EQUILIBRADO", "25W · 3GHz · GTX1200", 25, 30, 82, 45, 65, False, 60, 50, 6, True, "balance_performance", "powersave", False, False, True, "balanced", 3000000, "auto", 1, 1200),
     Preset("desempenho", "DESEMPENHO", "55W · 6c · GTX FULL", 55, 62, 92, 75, 110, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
-    Preset("monstro", "MONSTRO", "60W · 95C · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "auto", 0, 0),
+    Preset("monstro", "MONSTRO", "60W · FREQ MAX · GTX FULL", 60, 68, 95, 80, 120, False, 144, 100, 6, True, "performance", "performance", False, False, False, "performance", 3000000, "high", 0, 0),
 ]
 
 
@@ -413,7 +413,30 @@ class LinuxHw:
                 pass
         return 60
 
+    @staticmethod
+    def _is_screen_locked() -> bool:
+        try:
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = bus.call_sync(
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "GetActive",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except Exception:
+            return False
+
     def set_hz(self, hz: int) -> bool:
+        # NUNCA mexer no ApplyMonitorsConfig com a tela bloqueada (evita drmModeAtomicCommit / travar desbloqueio apos suspend!)
+        if self._is_screen_locked():
+            return False
         # 1) Nativo GNOME Wayland via org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig
         proxy, state = self._mutter_get_state()
         if proxy and state:
@@ -574,6 +597,7 @@ class LinuxHw:
             "cores": p.cores,
             "boost": p.boost,
             "epp": p.epp,
+            "cpu_min_khz": 3000000 if p.key == "monstro" else 1400000,
             "cpu_max_khz": p.cpu_max_khz,
             "aspm": p.aspm,
             "nvme_eco": p.nvme_eco,
@@ -594,8 +618,11 @@ class LinuxHw:
             save_mode(p.key)
         self.active_preset = p
         # powerprofilesctl ANTES do enforce-hw para nunca sobrescrever governor/ABM que aplicarmos!
+        # No AN515-44 'performance' nao existe no power-profiles-daemon: cai p/ 'balanced' p/ nunca ficar preso em power-saver!
         if shutil.which("powerprofilesctl"):
-            subprocess.run(["powerprofilesctl", "set", p.pp_profile], capture_output=True, timeout=3)
+            r = subprocess.run(["powerprofilesctl", "set", p.pp_profile], capture_output=True, timeout=3)
+            if r.returncode != 0 and p.pp_profile == "performance":
+                subprocess.run(["powerprofilesctl", "set", "balanced"], capture_output=True, timeout=3)
         # Aplicacao atomica + readback verificado em hardware (CPU cores/boost/gov/max_freq + SMU + Vega6 DPM + GTX lock + ASPM)
         run_helper("enforce-hw", json.dumps(self.preset_hw_spec(p)))
         if apply_brightness:
@@ -1335,6 +1362,27 @@ class NitroPowerWindow(QMainWindow):
                     Gio.DBusSignalFlags.NONE,
                     _on_sleep,
                 )
+                try:
+                    sbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                    def _on_screensaver(_conn, _sender, _path, _iface, _sig, params):
+                        try:
+                            (locked,) = params.unpack()
+                            if not locked:
+                                # Ao desbloquear, garante que Hz/modo (ex: MONSTRO 144Hz se plugou AC travado) entrem na hora!
+                                self.sig.resumed.emit()
+                        except Exception:
+                            pass
+                    sbus.signal_subscribe(
+                        "org.gnome.ScreenSaver",
+                        "org.gnome.ScreenSaver",
+                        "ActiveChanged",
+                        "/org/gnome/ScreenSaver",
+                        None,
+                        Gio.DBusSignalFlags.NONE,
+                        _on_screensaver,
+                    )
+                except Exception:
+                    pass
                 GLib.MainLoop().run()
             except Exception:
                 pass
@@ -1424,8 +1472,8 @@ class NitroPowerWindow(QMainWindow):
     def _on_system_resumed(self):
         if self.detect_paused:
             return
-        # Espera 1.2s apos acordar do sleep p/ kernel/gsd-power estabilizarem
-        QTimer.singleShot(1200, lambda: self._apply_boot_preset(early_boot=False))
+        # Espera 4.0s apos acordar do sleep p/ kernel, NVIDIA, DRM e GDM estabilizarem sem interferencia no desbloqueio
+        QTimer.singleShot(4000, lambda: self._apply_boot_preset(early_boot=False))
 
     def _reassert_display(self, hz: int, brightness: int, apply_brightness: bool):
         # Garante que gsd-power / Mutter nao sobrescrevam Hz e brilho apos plugar/desplugar AC

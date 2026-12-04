@@ -1,0 +1,4 @@
+# Acer Nitro 5 AN515-44: sempre que plugar o adaptador AC normal (sem modo Power Bank/Bypass),
+# dispara o modo MONSTRO (frequencia maxima em CPU, Vega6/DDR4/FCLK, GTX destravada, 60W SMU)
+# direto pelo kernel/udev, mesmo sem GUI aberta ou com tela bloqueada!
+ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="ACAD", ATTR{online}=="1", RUN+="/usr/local/sbin/nitro-power-helper on-ac-change"
