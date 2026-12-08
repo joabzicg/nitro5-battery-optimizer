@@ -43,13 +43,27 @@ namespace NitroPower
         public bool Discharging;
         public bool EnergySaver;
         public int Percent;
+        public int RawPercent;
         public double Watts;
+        public double SignedWatts;
         public double VoltageV;
         public double RemainingWh;
+        public double UsableWh;
         public double FullWh;
         public double DesignWh;
         public double HealthPct;
         public double HoursRemaining;
+    }
+
+    public class ChargerInfo
+    {
+        public bool Available;
+        public string Mode = "off";
+        public string Label = "NORMAL (135W)";
+        public bool Inhibit;
+        public int IchgMa = 2624;
+        public double AcLimitW = 133.1;
+        public int BatteryLimiter = -1; // -1=N/A, 0=OFF, 1=ON
     }
 
     public class SmuInfo
@@ -72,8 +86,14 @@ namespace NitroPower
         public SmuInfo Smu = new SmuInfo();
         public string GtxState = "?";
         public bool GtxAwake;
+        public double GtxWatts;
+        public string GtxPstate = "";
+        public int GtxTempC = -1;
+        public int GtxUtil;
+        public int GtxCapMhz;
         public double CpuPercent;
         public int CpuMhz;
+        public int CpuMaxMhz;
         public int DisplayHz;
         public int Brightness;
         public int ActiveCores;
@@ -88,6 +108,7 @@ namespace NitroPower
         public string FanMode = "AUTO";
         public int CpuFanRpm = -1;
         public int GpuFanRpm = -1;
+        public ChargerInfo Charger = new ChargerInfo();
         public string SchemeName = "Equilibrado";
         public string DetectedModeKey = "eco_agil";
         public string DetectedModeLabel = "ECO AGIL";
@@ -115,6 +136,9 @@ namespace NitroPower
         public bool NvmeEco;
         public uint WifiPs;
         public bool UsbSusp;
+        public int CpuMaxMhz;     // 0 = sem teto (3000+ MHz)
+        public int ProcMinPct;    // 5 normal, 100 no MONSTRO
+        public int GtxCapMhz;     // 0 = FULL, 300 = ECO, 1200 = EQUILIBRADO
         public Guid Scheme;
         public Guid Overlay;
     }
@@ -138,6 +162,7 @@ namespace NitroPower
         public static readonly Guid SubProcessor = new Guid("54533251-82be-4824-96c1-47b60b740d00");
         public static readonly Guid SetProcMin = new Guid("893dee8e-2bef-41e0-89c6-b55d0929964c");
         public static readonly Guid SetProcMax = new Guid("bc5038f7-23e0-4960-96da-33abaf5935ec");
+        public static readonly Guid SetProcFreqMax = new Guid("75b0ae3f-bce0-45a7-8c89-c9611c25e100");
         public static readonly Guid SetBoostMode = new Guid("be337238-0d82-4146-a960-4f3749d470c7");
         public static readonly Guid SetEpp = new Guid("36687f9e-e3a5-4dbf-b1dc-15eb381c6863");
         public static readonly Guid SetCpMin = new Guid("0cc5b647-c1df-4637-891a-dec35c318583");
@@ -174,6 +199,45 @@ namespace NitroPower
         public static readonly Guid SetEsPolicy = new Guid("5c5bb349-ad29-4ee2-9d0b-2b25270f7a81");
 
         public static string CurrentFanMode = "AUTO";
+        public const int ReservePct = 5;
+        public static int CurrentGtxCapMhz = 0;
+
+        public static int RescalePct(int rawPct)
+        {
+            return Math.Max(0, Math.Min(100, (int)Math.Round((rawPct - ReservePct) * 100.0 / (100 - ReservePct))));
+        }
+
+        // --- InpOutx64.dll P/Invoke para Compal EC SMBus -> CI Carregador TI BQ24780S ---
+        [DllImport("inpoutx64.dll")] private static extern bool IsInpOutDriverOpen();
+        [DllImport("inpoutx64.dll")] private static extern byte DlPortReadPortUchar(ushort port);
+        [DllImport("inpoutx64.dll")] private static extern void DlPortWritePortUchar(ushort port, byte val);
+
+        private static readonly object _ecLock = new object();
+        private static volatile bool _keeperStop;
+        private static Thread _keeperThread;
+        private static string _chargerMode = "off";
+        private static ChargerInfo _cachedCharger = new ChargerInfo();
+        private static DateTime _lastChargerRead = DateTime.MinValue;
+        private static int _cachedBatLimiter = -1;
+        private static DateTime _lastBatLimRead = DateTime.MinValue;
+        private static DateTime _lastGtxSmiRead = DateTime.MinValue;
+        private static double _cachedGtxW = 0.0;
+        private static string _cachedGtxPstate = "";
+        private static int _cachedGtxTemp = -1;
+        private static int _cachedGtxUtil = 0;
+
+        // TI BQ24780S (DevID=0x0032) via Compal EC SMBus (0x60..0x88) - calibrado AN515-44
+        private const byte BQ_ADDR = 0x12;
+        private const byte BQ_REG_OPT0 = 0x12;
+        private const byte BQ_REG_ICHG = 0x14;
+        private const byte BQ_REG_VCHG = 0x15;
+        private const byte BQ_REG_IIN = 0x3F;
+        private const ushort BQ_DEFAULT_OPT0 = 0x6108;
+        private const ushort BQ_DEFAULT_ICHG = 0x0A40; // 2624 mA
+        private const ushort BQ_DEFAULT_VCHG = 0x44C0; // 17600 mV
+        private const ushort BQ_DEFAULT_IIN = 0x0D00;  // 133.1W @ 20V
+
+        public static string CurrentChargerMode { get { return _chargerMode; } }
 
         private static readonly Guid GuidDevInterfaceBattery = new Guid("72631e54-78a4-11d0-bcf7-00aa00b7b32a");
         private static readonly Mutex RyzenMutex = new Mutex(false, @"Local\Nitro5_RyzenAdj_Lock");
@@ -513,7 +577,8 @@ namespace NitroPower
             if (GetSystemPowerStatus(out sps))
             {
                 info.AcOnline = (sps.ACLineStatus == 1);
-                info.Percent = (sps.BatteryLifePercent <= 100) ? sps.BatteryLifePercent : 0;
+                info.RawPercent = (sps.BatteryLifePercent <= 100) ? sps.BatteryLifePercent : 0;
+                info.Percent = RescalePct(info.RawPercent);
                 info.EnergySaver = ((sps.SystemStatusFlag & 1) != 0);
                 info.Discharging = !info.AcOnline;
             }
@@ -531,12 +596,17 @@ namespace NitroPower
                 info.Discharging = ((bs.PowerState & 2) != 0);
                 info.Charging = ((bs.PowerState & 4) != 0);
                 if (bs.Voltage > 0 && bs.Voltage != 0xFFFFFFFF) info.VoltageV = Math.Round(bs.Voltage / 1000.0, 2);
-                if (bs.Capacity != 0xFFFFFFFF) info.RemainingWh = Math.Round(bs.Capacity / 1000.0, 2);
+                if (bs.Capacity != 0xFFFFFFFF)
+                {
+                    info.RemainingWh = Math.Round(bs.Capacity / 1000.0, 2);
+                    info.UsableWh = Math.Max(0.0, Math.Round(info.RemainingWh - (info.FullWh * ReservePct / 100.0), 2));
+                }
                 if (bs.Rate != int.MinValue)
                 {
                     info.Watts = Math.Round(Math.Abs(bs.Rate) / 1000.0, 2);
-                    if (info.Discharging && info.Watts > 0.5 && info.RemainingWh > 0)
-                        info.HoursRemaining = Math.Round(info.RemainingWh / info.Watts, 1);
+                    info.SignedWatts = info.Charging ? info.Watts : (info.Discharging ? -info.Watts : 0.0);
+                    if (info.Discharging && info.Watts > 0.5 && info.UsableWh > 0)
+                        info.HoursRemaining = Math.Round(info.UsableWh / info.Watts, 1);
                 }
             }
             else
@@ -551,6 +621,7 @@ namespace NitroPower
 
         public static void Cleanup()
         {
+            try { StopChargerKeeper(true); } catch { }
             if (_batHandle != IntPtr.Zero) { CloseHandle(_batHandle); _batHandle = IntPtr.Zero; }
             if (_pBws != IntPtr.Zero) { Marshal.FreeHGlobal(_pBws); _pBws = IntPtr.Zero; }
             if (_pBs != IntPtr.Zero) { Marshal.FreeHGlobal(_pBs); _pBs = IntPtr.Zero; }
@@ -895,12 +966,332 @@ namespace NitroPower
 
         public static List<PresetDef> Presets = new List<PresetDef>
         {
-            new PresetDef { Key="eco_ultra", Title="ECO ULTRA", Sub="8W · 4c · 60Hz", StapmW=8, FastW=9, TctlC=68, TdcA=22, EdcA=30, PowerSaving=true, Hz=60, Brightness=15, Cores=4, Boost=0, Epp=75, Aspm=2, IgpuOnly=true, EsOn=true, NvmeEco=true, WifiPs=3u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
-            new PresetDef { Key="eco_agil", Title="ECO AGIL", Sub="9W · 4c · 60Hz", StapmW=9, FastW=10, TctlC=72, TdcA=24, EdcA=32, PowerSaving=false, Hz=60, Brightness=20, Cores=4, Boost=0, Epp=35, Aspm=2, IgpuOnly=true, EsOn=false, NvmeEco=true, WifiPs=2u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
-            new PresetDef { Key="equilibrado", Title="EQUILIBRADO", Sub="25W · 6c · 60Hz", StapmW=25, FastW=30, TctlC=82, TdcA=45, EdcA=65, PowerSaving=false, Hz=60, Brightness=50, Cores=6, Boost=2, Epp=35, Aspm=1, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=2u, UsbSusp=true, Scheme=PlanoEquilibrado, Overlay=OverlayEquilibrado },
-            new PresetDef { Key="desempenho", Title="DESEMPENHO", Sub="55W · 6c · 144Hz", StapmW=55, FastW=62, TctlC=92, TdcA=75, EdcA=110, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=10, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
-            new PresetDef { Key="monstro", Title="MONSTRO", Sub="60W · 95C · 144Hz", StapmW=60, FastW=68, TctlC=95, TdcA=80, EdcA=120, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=0, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
+            new PresetDef { Key="eco_ultra", Title="ECO ULTRA", Sub="7W · 1.4GHz · GTX300", StapmW=7, FastW=8, TctlC=68, TdcA=22, EdcA=30, PowerSaving=true, Hz=60, Brightness=15, Cores=4, Boost=0, Epp=75, Aspm=2, IgpuOnly=true, EsOn=true, NvmeEco=true, WifiPs=0u, UsbSusp=true, CpuMaxMhz=1400, ProcMinPct=5, GtxCapMhz=300, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
+            new PresetDef { Key="eco_agil", Title="ECO AGIL", Sub="9W · 1.7GHz · GTX300", StapmW=9, FastW=9, TctlC=72, TdcA=24, EdcA=32, PowerSaving=true, Hz=60, Brightness=20, Cores=4, Boost=0, Epp=35, Aspm=2, IgpuOnly=true, EsOn=false, NvmeEco=true, WifiPs=0u, UsbSusp=true, CpuMaxMhz=1700, ProcMinPct=5, GtxCapMhz=300, Scheme=PlanoEquilibrado, Overlay=OverlayEficiencia },
+            new PresetDef { Key="equilibrado", Title="EQUILIBRADO", Sub="25W · 3GHz · GTX1200", StapmW=25, FastW=30, TctlC=82, TdcA=45, EdcA=65, PowerSaving=false, Hz=60, Brightness=50, Cores=6, Boost=2, Epp=35, Aspm=1, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=true, CpuMaxMhz=0, ProcMinPct=5, GtxCapMhz=1200, Scheme=PlanoEquilibrado, Overlay=OverlayEquilibrado },
+            new PresetDef { Key="desempenho", Title="DESEMPENHO", Sub="55W · 6c · GTX FULL", StapmW=55, FastW=62, TctlC=92, TdcA=75, EdcA=110, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=10, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, CpuMaxMhz=0, ProcMinPct=5, GtxCapMhz=0, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
+            new PresetDef { Key="monstro", Title="MONSTRO", Sub="60W · FREQ MAX · FULL", StapmW=60, FastW=68, TctlC=95, TdcA=80, EdcA=120, PowerSaving=false, Hz=144, Brightness=100, Cores=6, Boost=2, Epp=0, Aspm=0, IgpuOnly=false, EsOn=false, NvmeEco=false, WifiPs=0u, UsbSusp=false, CpuMaxMhz=0, ProcMinPct=100, GtxCapMhz=0, Scheme=PlanoAltoDesemp, Overlay=OverlayDesempenho },
         };
+
+        // --- Compal EC SMBus -> CI Carregador TI BQ24780S (Power Bank 30W / Bypass 0W Bat / Carga Lenta) ---
+        private static bool EcWaitIbf()
+        {
+            for (int i = 0; i < 3000; i++)
+            {
+                if ((DlPortReadPortUchar(0x66) & 2) == 0) return true;
+                Thread.SpinWait(50);
+            }
+            return false;
+        }
+        private static bool EcWaitObf()
+        {
+            for (int i = 0; i < 3000; i++)
+            {
+                if ((DlPortReadPortUchar(0x66) & 1) != 0) return true;
+                Thread.SpinWait(50);
+            }
+            return false;
+        }
+        private static byte EcReadByte(byte reg)
+        {
+            if (!EcWaitIbf()) return 0xFF;
+            DlPortWritePortUchar(0x66, 0x80);
+            if (!EcWaitIbf()) return 0xFF;
+            DlPortWritePortUchar(0x62, reg);
+            if (!EcWaitObf()) return 0xFF;
+            return DlPortReadPortUchar(0x62);
+        }
+        private static bool EcWriteByte(byte reg, byte val)
+        {
+            if (!EcWaitIbf()) return false;
+            DlPortWritePortUchar(0x66, 0x81);
+            if (!EcWaitIbf()) return false;
+            DlPortWritePortUchar(0x62, reg);
+            if (!EcWaitIbf()) return false;
+            DlPortWritePortUchar(0x62, val);
+            return true;
+        }
+        private static int BqReadWord(byte reg, out byte st)
+        {
+            EcWriteByte(0x64, 0); EcWriteByte(0x65, 0);
+            EcWriteByte(0x61, 0);
+            EcWriteByte(0x62, BQ_ADDR);
+            EcWriteByte(0x63, reg);
+            EcWriteByte(0x88, 0);
+            EcWriteByte(0x84, 0);
+            EcWriteByte(0x60, 0x09); // SMBus Read Word
+            st = 0;
+            for (int i = 0; i < 80; i++)
+            {
+                st = EcReadByte(0x61);
+                if ((st & 0x80) != 0) break;
+                Thread.Sleep(2);
+            }
+            return EcReadByte(0x64) | (EcReadByte(0x65) << 8);
+        }
+        private static byte BqWriteWord(byte reg, ushort val)
+        {
+            EcWriteByte(0x61, 0);
+            EcWriteByte(0x62, BQ_ADDR);
+            EcWriteByte(0x63, reg);
+            EcWriteByte(0x88, 0);
+            EcWriteByte(0x84, 0x02);
+            EcWriteByte(0x64, (byte)(val & 0xFF));
+            EcWriteByte(0x65, (byte)((val >> 8) & 0xFF));
+            EcWriteByte(0x60, 0x08); // SMBus Write Word
+            byte st = 0;
+            for (int i = 0; i < 80; i++)
+            {
+                st = EcReadByte(0x61);
+                if ((st & 0x80) != 0) break;
+                Thread.Sleep(2);
+            }
+            return st;
+        }
+        public static bool RestoreBqDefaults()
+        {
+            try
+            {
+                if (!IsInpOutDriverOpen()) return false;
+                lock (_ecLock)
+                {
+                    BqWriteWord(BQ_REG_OPT0, BQ_DEFAULT_OPT0);
+                    BqWriteWord(BQ_REG_VCHG, BQ_DEFAULT_VCHG);
+                    BqWriteWord(BQ_REG_ICHG, BQ_DEFAULT_ICHG);
+                    BqWriteWord(BQ_REG_IIN, BQ_DEFAULT_IIN);
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+        public static void StopChargerKeeper(bool restoreDefaults)
+        {
+            _keeperStop = true;
+            Thread t = _keeperThread;
+            if (t != null && t.IsAlive)
+            {
+                try { t.Join(500); } catch { }
+            }
+            _keeperThread = null;
+            _chargerMode = "off";
+            if (restoreDefaults) RestoreBqDefaults();
+        }
+        public static bool SetChargerMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode) || mode == "off" || mode == "normal")
+            {
+                StopChargerKeeper(true);
+                _lastChargerRead = DateTime.MinValue;
+                return true;
+            }
+            if (mode != "bypass_25w" && mode != "limit_25w") return false;
+            try { if (!IsInpOutDriverOpen()) return false; } catch { return false; }
+
+            StopChargerKeeper(false);
+            bool inhibit = (mode == "bypass_25w");
+            ushort ichgReg = inhibit ? (ushort)0x0000 : (ushort)0x0200; // 0 mA ou ~512 mA (~6W)
+            ushort iinReg = 0x0200; // 20.5W @ 20V PD (passo 0x80 no BQ24780S)
+            ushort targetOpt0 = inhibit ? (ushort)(BQ_DEFAULT_OPT0 | 0x0001) : (ushort)(BQ_DEFAULT_OPT0 & ~0x0001);
+
+            _chargerMode = mode;
+            _keeperStop = false;
+            _keeperThread = new Thread(delegate()
+            {
+                DateTime lastSmu = DateTime.MinValue;
+                while (!_keeperStop)
+                {
+                    try
+                    {
+                        if ((DateTime.UtcNow - lastSmu).TotalSeconds >= 4.0)
+                        {
+                            lastSmu = DateTime.UtcNow;
+                            ApplySmuLocked(7, 8, 68, 22, 30, true);
+                        }
+                        lock (_ecLock)
+                        {
+                            BqWriteWord(BQ_REG_IIN, iinReg);
+                            BqWriteWord(BQ_REG_OPT0, targetOpt0);
+                            BqWriteWord(BQ_REG_ICHG, ichgReg);
+                            if (inhibit) BqWriteWord(BQ_REG_VCHG, 0x0000);
+                        }
+                    }
+                    catch { }
+                    for (int i = 0; i < 4 && !_keeperStop; i++) Thread.Sleep(20); // 80ms loop esmaga overwrite do EC!
+                }
+            });
+            _keeperThread.IsBackground = true;
+            _keeperThread.Start();
+            _lastChargerRead = DateTime.MinValue;
+            return true;
+        }
+        public static int ReadBatteryLimiter(bool force)
+        {
+            if (!force && (DateTime.UtcNow - _lastBatLimRead).TotalSeconds < 6.0) return _cachedBatLimiter;
+            _lastBatLimRead = DateTime.UtcNow;
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"root\WMI", "SELECT * FROM BatteryControl"))
+                {
+                    foreach (ManagementObject obj in s.Get())
+                    {
+                        ManagementBaseObject inParams = obj.GetMethodParameters("GetBatteryHealthControlStatus");
+                        inParams["uBatteryNo"] = (byte)1;
+                        inParams["uFunctionQuery"] = (byte)1;
+                        inParams["uReserved"] = new byte[] { 0, 0 };
+                        ManagementBaseObject outParams = obj.InvokeMethod("GetBatteryHealthControlStatus", inParams, null);
+                        if (outParams != null)
+                        {
+                            byte[] status = outParams["uFunctionStatus"] as byte[];
+                            if (status != null && status.Length > 0)
+                            {
+                                _cachedBatLimiter = (status[0] != 0) ? 1 : 0;
+                                return _cachedBatLimiter;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            catch { }
+            return _cachedBatLimiter;
+        }
+        public static bool SetBatteryLimiter(bool on)
+        {
+            try
+            {
+                using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"root\WMI", "SELECT * FROM BatteryControl"))
+                {
+                    foreach (ManagementObject obj in s.Get())
+                    {
+                        ManagementBaseObject inParams = obj.GetMethodParameters("SetBatteryHealthControl");
+                        inParams["uBatteryNo"] = (byte)1;
+                        inParams["uFunctionMask"] = (byte)1;
+                        inParams["uFunctionStatus"] = (byte)(on ? 1 : 0);
+                        inParams["uReservedIn"] = new byte[] { 0, 0 };
+                        obj.InvokeMethod("SetBatteryHealthControl", inParams, null);
+                        _cachedBatLimiter = on ? 1 : 0;
+                        _lastBatLimRead = DateTime.UtcNow;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+        public static ChargerInfo ReadChargerStatus(bool force, bool allowEcPoll)
+        {
+            if (!force && (DateTime.UtcNow - _lastChargerRead).TotalSeconds < 3.0)
+            {
+                _cachedCharger.Mode = _chargerMode;
+                _cachedCharger.BatteryLimiter = _cachedBatLimiter;
+                return _cachedCharger;
+            }
+            _lastChargerRead = DateTime.UtcNow;
+            ChargerInfo ci = new ChargerInfo();
+            ci.Mode = _chargerMode;
+            ci.Label = (_chargerMode == "bypass_25w") ? "BYPASS 0W BAT · AC<=20.5W"
+                : (_chargerMode == "limit_25w" ? "CARGA LENTA · AC<=20.5W" : "NORMAL (135W)");
+            ci.BatteryLimiter = ReadBatteryLimiter(force);
+            if (!allowEcPoll)
+            {
+                ci.Available = _cachedCharger.Available;
+                ci.Inhibit = (_chargerMode == "bypass_25w");
+                ci.IchgMa = (_chargerMode == "bypass_25w") ? 0 : (_chargerMode == "limit_25w" ? 512 : 2624);
+                ci.AcLimitW = (_chargerMode == "off") ? 133.1 : 20.5;
+                _cachedCharger = ci;
+                return ci;
+            }
+            try
+            {
+                if (IsInpOutDriverOpen())
+                {
+                    byte st1, st2, st3;
+                    int opt0, ichg, iin;
+                    lock (_ecLock)
+                    {
+                        opt0 = BqReadWord(BQ_REG_OPT0, out st1);
+                        ichg = BqReadWord(BQ_REG_ICHG, out st2);
+                        iin = BqReadWord(BQ_REG_IIN, out st3);
+                    }
+                    if ((st1 & 0x80) != 0 && (st3 & 0x80) != 0)
+                    {
+                        ci.Available = true;
+                        ci.Inhibit = ((opt0 & 1) != 0);
+                        ci.IchgMa = ichg;
+                        ci.AcLimitW = Math.Round(iin * 0.04, 1);
+                    }
+                }
+            }
+            catch { }
+            _cachedCharger = ci;
+            return ci;
+        }
+
+        // --- GTX 1650 Clock Lock & Real Telemetry (ZERO wakeup quando em D3!) ---
+        public static bool SetGtxCapMhz(int capMhz)
+        {
+            CurrentGtxCapMhz = capMhz > 0 ? Math.Max(300, Math.Min(1785, capMhz)) : 0;
+            // Se a GTX ja estiver dormindo em D3 e queremos modo ECO (300MHz), NAO chama nvidia-smi pra nao acordar a placa!
+            string st; bool awake;
+            ReadGtxState(out st, out awake);
+            if (!awake && CurrentGtxCapMhz == 300) return true;
+            try
+            {
+                string smi = @"C:\Windows\System32\nvidia-smi.exe";
+                if (!File.Exists(smi)) return false;
+                string args = (CurrentGtxCapMhz > 0) ? string.Format("-lgc 300,{0}", CurrentGtxCapMhz) : "-rgc";
+                ProcessStartInfo psi = new ProcessStartInfo(smi, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                using (Process pr = Process.Start(psi))
+                {
+                    if (!pr.WaitForExit(4000)) { try { pr.Kill(); } catch { } return false; }
+                    return pr.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void ReadGtxSmiIfAwake(bool awake, out double watts, out string pstate, out int tempC, out int util)
+        {
+            if (!awake)
+            {
+                watts = 0.0; pstate = "D3"; tempC = -1; util = 0;
+                _cachedGtxW = 0.0; _cachedGtxPstate = "D3"; _cachedGtxTemp = -1; _cachedGtxUtil = 0;
+                return;
+            }
+            if ((DateTime.UtcNow - _lastGtxSmiRead).TotalSeconds < 10.0 && !string.IsNullOrEmpty(_cachedGtxPstate) && _cachedGtxPstate != "D3")
+            {
+                watts = _cachedGtxW; pstate = _cachedGtxPstate; tempC = _cachedGtxTemp; util = _cachedGtxUtil;
+                return;
+            }
+            _lastGtxSmiRead = DateTime.UtcNow;
+            try
+            {
+                string smi = @"C:\Windows\System32\nvidia-smi.exe";
+                if (File.Exists(smi))
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(smi, "--query-gpu=pstate,power.draw,temperature.gpu,utilization.gpu --format=csv,noheader,nounits")
+                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                    using (Process pr = Process.Start(psi))
+                    {
+                        string outStr = pr.StandardOutput.ReadToEnd().Trim();
+                        if (!pr.WaitForExit(2000)) { try { pr.Kill(); } catch { } }
+                        string[] parts = outStr.Split(',');
+                        if (parts.Length >= 4)
+                        {
+                            _cachedGtxPstate = parts[0].Trim();
+                            double wTmp;
+                            if (double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out wTmp)) _cachedGtxW = wTmp;
+                            int tTmp;
+                            if (int.TryParse(parts[2].Trim(), out tTmp)) _cachedGtxTemp = tTmp;
+                            int uTmp;
+                            if (int.TryParse(parts[3].Trim(), out uTmp)) _cachedGtxUtil = uTmp;
+                        }
+                    }
+                }
+            }
+            catch { }
+            watts = _cachedGtxW; pstate = _cachedGtxPstate; tempC = _cachedGtxTemp; util = _cachedGtxUtil;
+        }
 
         private static void ApplyPresetInternal(PresetDef p, bool applyBrightness)
         {
@@ -908,16 +1299,19 @@ namespace NitroPower
             Guid sc = GetActiveScheme();
             int cpPct = (p.Cores == 2) ? 34 : (p.Cores == 3) ? 50 : (p.Cores == 4) ? 67 : (p.Cores == 5) ? 84 : 100;
 
-            // 1. Processador, PCIe e GPU
+            // 1. Processador (Nucleos + Teto MHz + Min% + Boost + EPP), PCIe e GPU
             WritePowerBoth(sc, SubProcessor, SetCpMax, (uint)cpPct);
             WritePowerBoth(sc, SubProcessor, SetCpMin, (uint)(p.Cores < 6 ? 0 : 100));
+            WritePowerBoth(sc, SubProcessor, SetProcMin, (uint)Math.Max(5, p.ProcMinPct));
+            WritePowerBoth(sc, SubProcessor, SetProcMax, 100u);
+            WritePowerBoth(sc, SubProcessor, SetProcFreqMax, (uint)Math.Max(0, p.CpuMaxMhz));
             WritePowerBoth(sc, SubProcessor, SetBoostMode, (uint)p.Boost);
             WritePowerBoth(sc, SubProcessor, SetEpp, (uint)p.Epp);
             WritePowerBoth(sc, SubPciExpress, SetAspm, (uint)p.Aspm);
             WritePowerBoth(sc, SubGraphics, SetGpuPref, (uint)(p.IgpuOnly ? 1 : 0));
             WritePowerBoth(sc, SubAmdSlider, SetAmdSlider, (uint)(p.IgpuOnly ? 0 : 3));
 
-            // 2. Subsistemas da Plataforma (coerencia total por modo: ZERO economia no DESEMPENHO/MONSTRO!)
+            // 2. Subsistemas da Plataforma (Wi-Fi=0 em todos p/ evitar stall eduroam/802.1X no AX200!)
             WritePowerBoth(sc, SubDisk, SetAhciLpm, (uint)(p.NvmeEco ? 2 : 0));
             WritePowerBoth(sc, SubDisk, SetNvmeNoppme, (uint)(p.NvmeEco ? 1 : 0));
             WritePowerBoth(sc, SubDisk, SetNvme1Idle, (uint)(p.NvmeEco ? 100 : 200));
@@ -943,6 +1337,7 @@ namespace NitroPower
             SetActiveScheme(sc);
             SetPowerOverlay(p.Overlay);
             SetNvidiaIgpuGlobal(p.IgpuOnly);
+            SetGtxCapMhz(p.GtxCapMhz);
             SetDisplayHz(p.Hz);
             if (applyBrightness) SetBrightness(p.Brightness);
 
@@ -1113,6 +1508,8 @@ namespace NitroPower
             s.Battery = ReadBattery();
             s.Smu = GetCachedSmu();
             ReadGtxState(out s.GtxState, out s.GtxAwake);
+            ReadGtxSmiIfAwake(s.GtxAwake, out s.GtxWatts, out s.GtxPstate, out s.GtxTempC, out s.GtxUtil);
+            s.GtxCapMhz = CurrentGtxCapMhz;
             ReadCpu(out s.CpuPercent, out s.CpuMhz);
             s.DisplayHz = GetDisplayHz();
 
@@ -1120,6 +1517,8 @@ namespace NitroPower
             s.SchemeName = sc == PlanoEquilibrado ? "Equilibrado" : (sc == PlanoAltoDesemp ? "Alto Desempenho" : (sc == PlanoDesempMax ? "Desempenho Max" : "Personalizado"));
             int cp = ReadPowerVal(sc, SubProcessor, SetCpMax, s.Battery.AcOnline);
             s.ActiveCores = (cp > 0) ? Math.Max(1, Math.Min(6, (int)Math.Round(cp * 6.0 / 100.0))) : 6;
+            int fm = ReadPowerVal(sc, SubProcessor, SetProcFreqMax, s.Battery.AcOnline);
+            s.CpuMaxMhz = (fm > 0) ? fm : 0;
             int b = ReadPowerVal(sc, SubProcessor, SetBoostMode, s.Battery.AcOnline);
             s.BoostMode = (b >= 0) ? b : 2;
             int epp = ReadPowerVal(sc, SubProcessor, SetEpp, s.Battery.AcOnline);
@@ -1140,6 +1539,7 @@ namespace NitroPower
             s.EsThresh = (es >= 0) ? es : 0;
             s.FanMode = CurrentFanMode;
             ReadAcerFanRpm(out s.CpuFanRpm, out s.GpuFanRpm);
+            s.Charger = ReadChargerStatus(false, true);
 
             // Detecta modo real atual com precisao
             string manual = GetManualMode();
@@ -1199,6 +1599,10 @@ namespace NitroPower
         private readonly List<double> _histApu = new List<double>();
         private readonly List<double> _histCpu = new List<double>();
         private readonly List<string> _histTime = new List<string>();
+        private readonly List<double> _winBat = new List<double>();
+        private readonly List<double> _winApu = new List<double>();
+        private readonly List<double> _winGtx = new List<double>();
+        private DateTime _lastDriftCheck = DateTime.MinValue;
         private const int MaxHist = 180;
         private double _hoverX = -1;
 
@@ -1211,6 +1615,9 @@ namespace NitroPower
         private Button _btnHz60, _btnHz144, _btnIgpu, _btnAutoGpu, _btnPs, _btnMp;
         private Button _btnNvmePerf, _btnNvmeEco, _btnUsbOff, _btnUsbOn, _btnEsOff, _btnEsOn;
         private Button _btnFanAuto, _btnFanMax, _btnFanCustom;
+        private Button _btnGtx300, _btnGtx1200, _btnGtxFull;
+        private Button _btnChgOff, _btnChgBypass, _btnChgSlow, _btnBat80;
+        private TextBlock _tChgReadout;
         private Button[] _wifiBtns = new Button[3];
         private Button[] _coreBtns = new Button[5];
         private Button[] _boostBtns = new Button[3];
@@ -1563,6 +1970,9 @@ namespace NitroPower
 
             // 3F. Controle de Subsistemas da Plataforma (NVMe PS4, Wi-Fi, USB, Economia ES, Ventoinhas Acer)
             body.Children.Add(BuildPlatformStrip());
+
+            // 3G. CI Carregador TI BQ24780S — Power Bank 30W / Bypass 0W Bat / Carga Lenta / Trava 80% EC
+            body.Children.Add(BuildChargerCard());
         }
 
         private Border BuildPlatformStrip()
@@ -1663,6 +2073,116 @@ namespace NitroPower
             root.Children.Add(fanRow);
             card.Child = root;
             return card;
+        }
+
+        private Border BuildChargerCard()
+        {
+            Border card = new Border { Background = BgPlate, BorderBrush = BorderLine, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(16, 12, 16, 12), Margin = new Thickness(0, 12, 0, 0) };
+            StackPanel root = new StackPanel();
+            Grid hdr = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+            hdr.Children.Add(new TextBlock { Text = "CI CARREGADOR TI BQ24780S · POWER BANK 30W / AC LIMIT", FontFamily = MonoFont, FontWeight = FontWeights.Bold, FontSize = 12.5, Foreground = AccentOrange });
+            _tChgReadout = new TextBlock { Text = "CI BQ24780S: lendo...", FontFamily = MonoFont, FontSize = 11.5, Foreground = SignalCyan, HorizontalAlignment = HorizontalAlignment.Right };
+            hdr.Children.Add(_tChgReadout);
+            root.Children.Add(hdr);
+
+            UniformGrid row = new UniformGrid { Columns = 4 };
+            _btnChgOff = MakeSegBtn("NORMAL (135W)", delegate { ApplyChargerMode("off", "NORMAL (135W)"); });
+            _btnChgBypass = MakeSegBtn("BYPASS 0W BAT (AC 20.5W)", delegate { ApplyChargerMode("bypass_25w", "BYPASS 0W BAT (AC 20.5W + ECO)"); });
+            _btnChgSlow = MakeSegBtn("CARGA LENTA (AC 20.5W)", delegate { ApplyChargerMode("limit_25w", "CARGA LENTA (AC 20.5W + ECO)"); });
+            _btnBat80 = MakeSegBtn("TRAVA 80%: --", delegate { ToggleBatteryLimiter(); });
+            row.Children.Add(_btnChgOff);
+            row.Children.Add(_btnChgBypass);
+            row.Children.Add(_btnChgSlow);
+            row.Children.Add(_btnBat80);
+            root.Children.Add(row);
+
+            card.Child = root;
+            return card;
+        }
+
+        private void ApplyChargerMode(string mode, string label)
+        {
+            _lblStatusMsg.Text = "Aplicando CI BQ24780S -> " + label + "...";
+            Stopwatch sw = Stopwatch.StartNew();
+            Task.Run(delegate
+            {
+                bool ok = NativeHw.SetChargerMode(mode);
+                if (ok && mode != "off")
+                {
+                    _acAutoMonstroActive = false;
+                    NativeHw.ApplyPreset(NativeHw.Presets[0]); // Trava ECO ULTRA 7W pra nunca passar de 20.5W no Power Bank!
+                }
+                NativeHw.ReadChargerStatus(true, true);
+                sw.Stop();
+                Dispatcher.Invoke(delegate
+                {
+                    _lblStatusMsg.Text = ok
+                        ? string.Format("CI BQ24780S -> {0} ativo ({1} ms)!", label, sw.ElapsedMilliseconds)
+                        : "Falha ao acessar CI BQ24780S (verifique inpoutx64.dll / Admin).";
+                    RefreshTick();
+                });
+            });
+        }
+
+        private void ToggleBatteryLimiter()
+        {
+            int cur = NativeHw.ReadBatteryLimiter(false);
+            bool want = (cur != 1);
+            RunAsync("Trava 80% EC -> " + (want ? "ON" : "OFF"), delegate
+            {
+                NativeHw.SetBatteryLimiter(want);
+                NativeHw.ReadChargerStatus(true, false);
+            });
+        }
+
+        private void ShowSourceChoiceDialog()
+        {
+            BatteryInfo b = NativeHw.ReadBattery();
+            Window dlg = new Window
+            {
+                Title = "Nitro Power — Escolher Fonte de Energia",
+                Width = 490, SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                ResizeMode = ResizeMode.NoResize, Topmost = true,
+                Background = BgChassis, Foreground = TextPrimary,
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI")
+            };
+            StackPanel sp = new StackPanel { Margin = new Thickness(18, 16, 18, 16) };
+            sp.Children.Add(new TextBlock { Text = "QUAL FONTE VOCE VAI USAR AGORA?", FontFamily = MonoFont, FontWeight = FontWeights.Bold, FontSize = 14.5, Foreground = AccentOrange, Margin = new Thickness(0, 0, 0, 8) });
+            sp.Children.Add(new TextBlock
+            {
+                Text = string.Format("Bateria atual: {0}% util ({1}% real · reserva {2}%).\nEscolha o modo do CI carregador TI BQ24780S:", b.Percent, b.RawPercent, NativeHw.ReservePct),
+                Foreground = TextMuted, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12)
+            });
+
+            Action<string, string, string, MediaBrush, Action> addOpt = delegate(string t, string sub, string bgHex, MediaBrush border, Action act)
+            {
+                StackPanel optSp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left };
+                optSp.Children.Add(new TextBlock { Text = t, FontWeight = FontWeights.Bold, FontSize = 13, Foreground = TextPrimary });
+                optSp.Children.Add(new TextBlock { Text = sub, FontSize = 11.5, Foreground = TextMuted, Margin = new Thickness(0, 2, 0, 0) });
+                Button btn = new Button
+                {
+                    Style = _darkBtnStyle, Content = optSp, Background = BrushHex(bgHex), BorderBrush = border,
+                    BorderThickness = new Thickness(1), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 0, 0, 8),
+                    HorizontalContentAlignment = HorizontalAlignment.Left, Cursor = Cursors.Hand
+                };
+                btn.Click += delegate { dlg.Close(); act(); };
+                sp.Children.Add(btn);
+            };
+
+            addOpt("POWER BANK 30W · BYPASS 0W BAT", "Mantem 0W na bateria · Teto AC <= 20.5W · Modo ECO ULTRA (7W)", "#12241A", SignalGreen,
+                delegate { ApplyChargerMode("bypass_25w", "BYPASS 0W BAT (AC 20.5W + ECO)"); });
+            addOpt("POWER BANK 30W · CARGA LENTA", "Teto AC <= 20.5W · Carrega devagar (~6W) + Modo ECO ULTRA (7W)", "#10202B", SignalCyan,
+                delegate { ApplyChargerMode("limit_25w", "CARGA LENTA (AC 20.5W + ECO)"); });
+            addOpt("FONTE ORIGINAL 135W · TACAR FOGO (NORMAL)", "Libera carga 135W no CI BQ24780S e entra em MONSTRO (se no AC)", "#2B1814", AccentOrange,
+                delegate
+                {
+                    ApplyChargerMode("off", "NORMAL (135W)");
+                    if (NativeHw.ReadBattery().AcOnline) TriggerModeSwitch("monstro", "MONSTRO (FONTE 135W)", false);
+                });
+
+            dlg.Content = sp;
+            dlg.ShowDialog();
         }
 
         private StackPanel MakeLegendItem(string label, MediaBrush col, bool dashed)
@@ -1811,12 +2331,21 @@ namespace NitroPower
             }
             sp.Children.Add(aGrid);
 
-            UniformGrid gpuGrid = new UniformGrid { Columns = 2 };
+            UniformGrid gpuGrid = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 6) };
             _btnIgpu = MakeSegBtn("FORCAR iGPU RADEON", delegate { ApplyFineGpu(true); });
             _btnAutoGpu = MakeSegBtn("OPTIMUS AUTO (GTX)", delegate { ApplyFineGpu(false); });
             gpuGrid.Children.Add(_btnIgpu);
             gpuGrid.Children.Add(_btnAutoGpu);
             sp.Children.Add(gpuGrid);
+
+            UniformGrid gtxCapGrid = new UniformGrid { Columns = 3 };
+            _btnGtx300 = MakeSegBtn("GTX 300MHz", delegate { RunAsync("GTX Lock -> 300MHz", delegate { NativeHw.SetManualMode("custom"); NativeHw.SetGtxCapMhz(300); }); });
+            _btnGtx1200 = MakeSegBtn("GTX 1200MHz", delegate { RunAsync("GTX Lock -> 1200MHz", delegate { NativeHw.SetManualMode("custom"); NativeHw.SetGtxCapMhz(1200); }); });
+            _btnGtxFull = MakeSegBtn("GTX FULL", delegate { RunAsync("GTX Clock -> FULL", delegate { NativeHw.SetManualMode("custom"); NativeHw.SetGtxCapMhz(0); }); });
+            gtxCapGrid.Children.Add(_btnGtx300);
+            gtxCapGrid.Children.Add(_btnGtx1200);
+            gtxCapGrid.Children.Add(_btnGtxFull);
+            sp.Children.Add(gtxCapGrid);
 
             card.Child = sp;
             return card;
@@ -2019,6 +2548,13 @@ namespace NitroPower
 
             if (acOnline)
             {
+                // Se modo Power Bank 30W / Bypass estiver ativo no CI BQ24780S, NUNCA subir para MONSTRO!
+                if (NativeHw.CurrentChargerMode != "off")
+                {
+                    _acAutoMonstroActive = false;
+                    if (_lblStatusMsg != null) _lblStatusMsg.Text = "AC detectado com CI BQ24780S limitado — mantendo ECO ULTRA!";
+                    return;
+                }
                 // Conectou o carregador: independente da trava manual, ativa MONSTRO automaticamente!
                 string cur = NativeHw.GetManualMode();
                 if (string.IsNullOrEmpty(cur) || cur == "monstro" || cur == "desempenho") cur = "eco_agil";
@@ -2147,18 +2683,46 @@ namespace NitroPower
             }
         }
 
+        private void CheckHwDriftIfDue()
+        {
+            // Watchdog leve a cada 20s: NUNCA interfere se usuario esta em 'custom' ou com DETECCAO PAUSADA!
+            if (_detectPaused || NativeHw.CurrentChargerMode != "off") return;
+            if ((DateTime.UtcNow - _lastDriftCheck).TotalSeconds < 20.0) return;
+            _lastDriftCheck = DateTime.UtcNow;
+            string cur = NativeHw.GetManualMode();
+            if (string.IsNullOrEmpty(cur) || cur == "auto" || cur == "custom") return;
+            PresetDef p = NativeHw.Presets.Find(delegate(PresetDef x) { return x.Key == cur; });
+            if (p == null) return;
+            NativeHw.ReadSmuLocked();
+            SmuInfo smu = NativeHw.GetCachedSmu();
+            if (smu.Available && smu.StapmLimit > 0 && Math.Abs(smu.StapmLimit - p.StapmW) >= 2.0)
+            {
+                Task.Run(delegate
+                {
+                    NativeHw.ApplySmuLocked(p.StapmW, p.FastW, p.TctlC, p.TdcA, p.EdcA, p.PowerSaving);
+                    NativeHw.ReadSmuLocked();
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_lblStatusMsg != null) _lblStatusMsg.Text = string.Format("Watchdog HW re-travou SMU {0} ({1:0}W -> {2}W)", p.Title, smu.StapmLimit, p.StapmW);
+                    }));
+                });
+            }
+        }
+
         private void RefreshTick()
         {
             try
             {
                 bool activeUi = (IsVisible && WindowState != WindowState.Minimized);
-                // Quando na bandeja: le APENAS bateria + GTX (~0.1ms), sem watchdog bloqueando manual!
+                // Quando na bandeja: le APENAS bateria + GTX (~0.1ms) + estado leve do charger sem spam EC!
                 if (!activeUi)
                 {
                     TelemetrySnapshot slim = new TelemetrySnapshot();
                     slim.Time = DateTime.Now;
                     slim.Battery = NativeHw.ReadBattery();
+                    slim.Charger = NativeHw.ReadChargerStatus(false, false);
                     CheckAcAutoMonstro(slim.Battery.AcOnline);
+                    CheckHwDriftIfDue();
                     NativeHw.ReadGtxState(out slim.GtxState, out slim.GtxAwake);
                     slim.DisplayHz = NativeHw.GetDisplayHz();
                     slim.DetectedModeLabel = _lastSnap != null ? _lastSnap.DetectedModeLabel : "NITRO POWER";
@@ -2170,6 +2734,7 @@ namespace NitroPower
                 NativeHw.ReadSmuLocked();
                 TelemetrySnapshot s = NativeHw.CollectSnapshot();
                 CheckAcAutoMonstro(s.Battery.AcOnline);
+                CheckHwDriftIfDue();
                 _lastSnap = s;
                 _uiTickCount++;
 
@@ -2190,12 +2755,27 @@ namespace NitroPower
                 _lblControlBadge.Foreground = isAuto ? SignalGreen : AccentOrange;
                 HighlightModeButton(s.DetectedModeKey);
 
-                // Meters
+                // Meters (100% sensores reais + BYPASS 0W + Reserva 5% util!)
                 if (s.Battery.AcOnline)
                 {
-                    _vWatts.Text = s.Battery.Charging ? string.Format("+{0:0.0} W", s.Battery.Watts) : "TOMADA";
-                    _vWatts.Foreground = SignalBlue;
-                    _vWattsSub.Text = string.Format("{0:0.00}V · {1}", s.Battery.VoltageV, s.Battery.Charging ? "Carregando" : "AC");
+                    if (s.Charger.Mode != "off" && s.Charger.Inhibit)
+                    {
+                        _vWatts.Text = "BYPASS 0W";
+                        _vWatts.Foreground = SignalGreen;
+                        _vWattsSub.Text = string.Format("AC<={0:0}W · Bat {1:+0.0;-0.0;0.0}W", s.Charger.AcLimitW, s.Battery.SignedWatts);
+                    }
+                    else if (s.Charger.Mode != "off")
+                    {
+                        _vWatts.Text = string.Format("{0:+0.0;-0.0;0.0} W", s.Battery.SignedWatts);
+                        _vWatts.Foreground = SignalGreen;
+                        _vWattsSub.Text = string.Format("AC<={0:0}W · Carga Lenta", s.Charger.AcLimitW);
+                    }
+                    else
+                    {
+                        _vWatts.Text = s.Battery.Charging ? string.Format("+{0:0.0} W", s.Battery.Watts) : "TOMADA";
+                        _vWatts.Foreground = SignalBlue;
+                        _vWattsSub.Text = string.Format("{0:0.00}V · {1}", s.Battery.VoltageV, s.Battery.Charging ? "Carregando" : "AC");
+                    }
                 }
                 else
                 {
@@ -2227,14 +2807,26 @@ namespace NitroPower
                 }
 
                 _vBat.Text = s.Battery.AcOnline ? (s.Battery.Percent + "%") : string.Format("~{0:0.0} h", s.Battery.HoursRemaining);
-                _vBatSub.Text = string.Format("{0}% · {1:0.0}/{2:0.0}Wh", s.Battery.Percent, s.Battery.RemainingWh, s.Battery.FullWh);
+                _vBatSub.Text = string.Format("{0}% util ({1}% real) · {2:0.0}/{3:0.0}Wh", s.Battery.Percent, s.Battery.RawPercent, s.Battery.UsableWh, s.Battery.FullWh * 0.95);
 
-                _vGtx.Text = s.GtxState;
-                _vGtx.Foreground = s.GtxAwake ? AccentOrange : SignalGreen;
-                _vGtxSub.Text = "ES: " + (s.Battery.EnergySaver ? "ON" : "OFF") + " · " + s.SchemeName;
+                if (s.GtxAwake && !string.IsNullOrEmpty(s.GtxPstate) && s.GtxPstate != "D3")
+                {
+                    _vGtx.Text = s.GtxWatts > 0 ? string.Format("{0} · {1:0.0}W", s.GtxPstate, s.GtxWatts) : (s.GtxPstate + " ATIVA");
+                    _vGtx.Foreground = (s.GtxWatts > 3.5 || s.GtxUtil > 5) ? AccentOrange : SignalGreen;
+                    string capTag = s.GtxCapMhz > 0 ? ("LOCK " + s.GtxCapMhz + "M") : "FULL";
+                    string tTag = s.GtxTempC >= 0 ? (s.GtxTempC + "C") : "--C";
+                    _vGtxSub.Text = string.Format("{0} · {1}% · {2} · ES:{3}", tTag, s.GtxUtil, capTag, s.Battery.EnergySaver ? "ON" : "OFF");
+                }
+                else
+                {
+                    _vGtx.Text = s.GtxAwake ? s.GtxState : "D3 · 0.0W";
+                    _vGtx.Foreground = s.GtxAwake ? AccentOrange : SignalGreen;
+                    _vGtxSub.Text = "ES: " + (s.Battery.EnergySaver ? "ON" : "OFF") + " · " + s.SchemeName;
+                }
 
                 _vCpu.Text = string.Format("{0:0}% · {1}Hz", s.CpuPercent, s.DisplayHz);
-                _vCpuSub.Text = string.Format("{0} MHz · {1}/6 nucleos", s.CpuMhz, s.ActiveCores);
+                string tetoGhz = s.CpuMaxMhz > 0 ? string.Format(" (teto {0:0.0}G)", s.CpuMaxMhz / 1000.0) : "";
+                _vCpuSub.Text = string.Format("{0}MHz{1} · {2}/6 nucleos", s.CpuMhz, tetoGhz, s.ActiveCores);
 
                 // Sync control states
                 StyleSeg(_btnHz60, s.DisplayHz <= 65);
@@ -2248,6 +2840,31 @@ namespace NitroPower
                 for (int i = 0; i < 3; i++) StyleSeg(_aspmBtns[i], s.Aspm == i);
                 StyleSeg(_btnIgpu, s.GpuPref == 1);
                 StyleSeg(_btnAutoGpu, s.GpuPref == 0);
+                StyleSeg(_btnGtx300, s.GtxCapMhz == 300);
+                StyleSeg(_btnGtx1200, s.GtxCapMhz == 1200);
+                StyleSeg(_btnGtxFull, s.GtxCapMhz == 0);
+                StyleSeg(_btnChgOff, s.Charger.Mode == "off");
+                StyleSeg(_btnChgBypass, s.Charger.Mode == "bypass_25w");
+                StyleSeg(_btnChgSlow, s.Charger.Mode == "limit_25w");
+                if (_btnBat80 != null)
+                {
+                    int bl = s.Charger.BatteryLimiter;
+                    _btnBat80.Content = "TRAVA 80%: " + (bl == 1 ? "ON" : (bl == 0 ? "OFF" : "N/A"));
+                    StyleSeg(_btnBat80, bl == 1);
+                }
+                if (_tChgReadout != null)
+                {
+                    if (s.Charger.Available)
+                    {
+                        string inh = s.Charger.Inhibit ? "INHIBIT ON" : string.Format("Ichg {0}mA", s.Charger.IchgMa);
+                        _tChgReadout.Text = string.Format("CI BQ24780S: {0} | {1} · AC<={2:0.0}W", s.Charger.Label, inh, s.Charger.AcLimitW);
+                        _tChgReadout.Foreground = s.Charger.Mode != "off" ? SignalGreen : SignalCyan;
+                    }
+                    else
+                    {
+                        _tChgReadout.Text = "CI BQ24780S: " + s.Charger.Label;
+                    }
+                }
                 StyleSeg(_btnEsOn, s.EsThresh >= 90 || s.Battery.EnergySaver);
                 StyleSeg(_btnEsOff, s.EsThresh < 90 && !s.Battery.EnergySaver);
                 StyleSeg(_btnNvmeEco, s.NvmeEco);
@@ -2286,63 +2903,65 @@ namespace NitroPower
             double H = _breakCanvas.ActualHeight;
             if (W < 120 || H < 80) return;
 
-            // 1. APU Ryzen (real medido pelo SMU!)
+            // 100% SENSORES REAIS (igual ao Nitro Power Linux: ZERO valores chutados + janela movel 5s pro Resto!)
             double apuW = (s.Smu.Available && s.Smu.FastValue >= 0) ? s.Smu.FastValue
-                : ((s.Smu.Available && s.Smu.StapmValue >= 0) ? s.Smu.StapmValue : Math.Round(1.8 + (s.CpuPercent / 100.0) * 7.5, 1));
+                : ((s.Smu.Available && s.Smu.StapmValue >= 0) ? s.Smu.StapmValue : 0.0);
+            double gtxW = s.GtxAwake ? (s.GtxWatts > 0 ? s.GtxWatts : 5.0) : 0.0;
 
-            // 2. Tela 15.6" IPS (calibrada: backlight + 60/144Hz TCON)
-            double screenW = Math.Round(0.6 + (s.Brightness / 100.0) * 3.2 + (s.DisplayHz > 90 ? 2.5 : 0.3), 1);
+            List<string> labels = new List<string>();
+            List<double> vals = new List<double>();
+            List<MediaBrush> cols = new List<MediaBrush>();
 
-            // 3. GTX 1650 (real via cfgmgr32: 0W em D3, ~5W se acordada em D0)
-            double gtxW = s.GtxAwake ? 5.0 : 0.0;
+            labels.Add(string.Format("APU Ryzen ({0}/6c · SMU real)", s.ActiveCores));
+            vals.Add(Math.Max(0.0, apuW));
+            cols.Add(SignalGold);
 
-            // 4. Armazenamento & Redes (2x NVMe + Wi-Fi + USB conforme modo real ativo!)
-            double nvmeW = s.NvmeEco ? 0.7 : 1.8;
-            double wifiW = (s.WifiPs >= 3) ? 0.4 : (s.WifiPs >= 1 ? 0.6 : 1.0);
-            double usbW = (s.UsbSusp == 1) ? 0.1 : 0.4;
-            double ioW = Math.Round(nvmeW + wifiW + usbW, 1);
+            string gtxLbl = s.GtxAwake
+                ? string.Format("GTX 1650 ({0} · real)", string.IsNullOrEmpty(s.GtxPstate) ? "D0" : s.GtxPstate)
+                : "GTX 1650 (D3 Sleep · 0W)";
+            labels.Add(gtxLbl);
+            vals.Add(Math.Max(0.0, gtxW));
+            cols.Add(s.GtxAwake ? SignalRed : SignalGreen);
 
-            // Total medido na bateria (ou soma estimada na tomada)
-            double totalW = (!s.Battery.AcOnline && s.Battery.Watts > 1.0)
-                ? s.Battery.Watts
-                : (apuW + screenW + gtxW + ioW + 2.2);
-
-            double knownSum = apuW + screenW + gtxW + ioW;
-            if (!s.Battery.AcOnline && knownSum > totalW * 0.90 && knownSum > 0.1)
+            double totalW;
+            if (!s.Battery.AcOnline && s.Battery.Watts > 0.5)
             {
-                double scale = (totalW * 0.88) / knownSum;
-                screenW = Math.Round(screenW * scale, 1);
-                ioW = Math.Round(ioW * scale, 1);
-                if (gtxW > 0) gtxW = Math.Round(gtxW * scale, 1);
-                knownSum = apuW + screenW + gtxW + ioW;
-            }
-            // 5. Placa-mae / 32GB DDR4 / Ventoinhas / Perdas VRM / LED teclado
-            double boardW = Math.Max(0.4, Math.Round(totalW - knownSum, 1));
-            double denom = Math.Max(0.1, apuW + screenW + gtxW + ioW + boardW);
+                // Janela movel de ~5s (7 ticks x 750ms) sincroniza SMU+GTX com o latch de ~5s do EC da bateria!
+                _winBat.Add(s.Battery.Watts);
+                _winApu.Add(apuW);
+                _winGtx.Add(gtxW);
+                if (_winBat.Count > 7) { _winBat.RemoveAt(0); _winApu.RemoveAt(0); _winGtx.RemoveAt(0); }
+                double avgBat = 0, avgApu = 0, avgGtx = 0;
+                for (int i = 0; i < _winBat.Count; i++) { avgBat += _winBat[i]; avgApu += _winApu[i]; avgGtx += _winGtx[i]; }
+                avgBat /= _winBat.Count; avgApu /= _winApu.Count; avgGtx /= _winGtx.Count;
 
-            _vBreakTotal.Text = s.Battery.AcOnline
-                ? string.Format("EST. {0:0.0}W (AC)", denom)
-                : string.Format("TOTAL {0:0.0}W", totalW);
+                double restW = Math.Max(0.0, Math.Round(avgBat - avgApu - avgGtx, 1));
+                labels.Add(string.Format("Resto (Tela {0}% {1}Hz + Placa/SSD/WiFi)", s.Brightness, s.DisplayHz));
+                vals.Add(restW);
+                cols.Add(SignalCyan);
+
+                totalW = s.Battery.Watts;
+                _vBreakTotal.Text = string.Format("REAL (BAT) · {0:0.00}W", totalW);
+            }
+            else
+            {
+                _winBat.Clear(); _winApu.Clear(); _winGtx.Clear();
+                totalW = apuW + gtxW;
+                _vBreakTotal.Text = string.Format("SENSORES REAIS · {0:0.0}W", totalW);
+            }
+
+            double denom = 0.0;
+            for (int i = 0; i < vals.Count; i++) denom += vals[i];
+            if (denom < 0.1) denom = 0.1;
 
             // Barra empilhada proporcional no topo (13px)
             double barH = 13;
             double curX = 0;
-            double[] vals = new double[] { apuW, screenW, ioW, boardW, gtxW };
-            MediaBrush[] cols = new MediaBrush[] { SignalGold, SignalCyan, SignalViolet, TextMuted, SignalRed };
-            string[] names = new string[]
-            {
-                string.Format("APU Ryzen ({0}/6c)", s.ActiveCores),
-                string.Format("Tela ({0}% · {1}Hz)", s.Brightness, s.DisplayHz),
-                string.Format("2xNVMe+WiFi ({0})", s.NvmeEco ? "PS4" : "Normal"),
-                "Placa/32GB/Fans/VRM",
-                string.Format("GTX 1650 ({0})", s.GtxAwake ? "D0!" : "D3")
-            };
-
             Border trackBg = new Border { Width = W, Height = barH, Background = GridBrush, CornerRadius = new CornerRadius(4) };
             Canvas.SetLeft(trackBg, 0); Canvas.SetTop(trackBg, 0);
             _breakCanvas.Children.Add(trackBg);
 
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < vals.Count; i++)
             {
                 double segW = (vals[i] / denom) * W;
                 if (segW < 1.5) continue;
@@ -2356,50 +2975,52 @@ namespace NitroPower
                 curX += segW;
             }
 
-            // 5 linhas detalhadas com barra individual + W + %
-            double rowY = 21;
-            double rowStep = 29;
-            for (int i = 0; i < 5; i++)
+            // Linhas detalhadas com barra individual + W + %
+            double rowY = 24;
+            double rowStep = (vals.Count <= 3) ? 44 : 30;
+            for (int i = 0; i < vals.Count; i++)
             {
                 double pct = (vals[i] / denom) * 100.0;
                 Ellipse dot = new Ellipse { Width = 7, Height = 7, Fill = cols[i] };
                 Canvas.SetLeft(dot, 0); Canvas.SetTop(dot, rowY + 3.5);
                 _breakCanvas.Children.Add(dot);
 
-                AddBreakText(names[i], 13, rowY, TextPrimary, 11.2, FontWeights.SemiBold);
+                AddBreakText(labels[i], 13, rowY, TextPrimary, 11.5, FontWeights.SemiBold);
                 string valStr = string.Format("{0:0.0}W ({1:0}%)", vals[i], pct);
                 TextBlock vt = new TextBlock
                 {
-                    Text = valStr, Foreground = cols[i], FontSize = 11.2, FontWeight = FontWeights.Bold,
-                    FontFamily = MonoFont, Width = 100, TextAlignment = TextAlignment.Right
+                    Text = valStr, Foreground = cols[i], FontSize = 11.5, FontWeight = FontWeights.Bold,
+                    FontFamily = MonoFont, Width = 104, TextAlignment = TextAlignment.Right
                 };
-                Canvas.SetLeft(vt, Math.Max(0, W - 100));
+                Canvas.SetLeft(vt, Math.Max(0, W - 104));
                 Canvas.SetTop(vt, rowY);
                 _breakCanvas.Children.Add(vt);
 
-                double mbY = rowY + 17;
-                System.Windows.Shapes.Rectangle tr = new System.Windows.Shapes.Rectangle { Width = W, Height = 4.5, Fill = MiniTrackBrush, RadiusX = 2, RadiusY = 2 };
+                double mbY = rowY + 19;
+                System.Windows.Shapes.Rectangle tr = new System.Windows.Shapes.Rectangle { Width = W, Height = 5.0, Fill = MiniTrackBrush, RadiusX = 2, RadiusY = 2 };
                 Canvas.SetLeft(tr, 0); Canvas.SetTop(tr, mbY);
                 _breakCanvas.Children.Add(tr);
                 double fillW = Math.Max(vals[i] > 0.05 ? 3 : 0, (pct / 100.0) * W);
                 if (fillW > 0)
                 {
-                    System.Windows.Shapes.Rectangle mf = new System.Windows.Shapes.Rectangle { Width = fillW, Height = 4.5, Fill = cols[i], RadiusX = 2, RadiusY = 2 };
+                    System.Windows.Shapes.Rectangle mf = new System.Windows.Shapes.Rectangle { Width = fillW, Height = 5.0, Fill = cols[i], RadiusX = 2, RadiusY = 2 };
                     Canvas.SetLeft(mf, 0); Canvas.SetTop(mf, mbY);
                     _breakCanvas.Children.Add(mf);
                 }
                 rowY += rowStep;
             }
 
-            // Dica inteligente apontando exatamente o que ajustar nos controles abaixo
+            // Dica inteligente
             if (s.Battery.AcOnline)
             {
-                _vBreakTip.Text = "Na tomada (AC): potencia liberada sem restricao.";
-                _vBreakTip.Foreground = SignalBlue;
+                _vBreakTip.Text = s.Charger.Mode != "off"
+                    ? string.Format("Power Bank ativo ({0}) · sensores 100% reais", s.Charger.Label)
+                    : "Na tomada (AC) · potencia liberada · sensores 100% reais";
+                _vBreakTip.Foreground = s.Charger.Mode != "off" ? SignalGreen : SignalBlue;
             }
             else if (s.GtxAwake)
             {
-                _vBreakTip.Text = "! Vilao: GTX 1650 acordada (+5W) -> clique FORCAR iGPU";
+                _vBreakTip.Text = string.Format("! Vilao: GTX 1650 acordada ({0:0.0}W) -> clique FORCAR iGPU ou GTX 300MHz", gtxW);
                 _vBreakTip.Foreground = SignalRed;
             }
             else if (s.DisplayHz > 90)
@@ -2412,29 +3033,14 @@ namespace NitroPower
                 _vBreakTip.Text = string.Format("! Dica: Brilho {0}% -> baixar p/ 20% poupa ~{1:0.0}W", s.Brightness, (s.Brightness - 20) * 0.032);
                 _vBreakTip.Foreground = SignalCyan;
             }
-            else if (!s.NvmeEco)
-            {
-                _vBreakTip.Text = "! Dica: Ative NVMe PS4 ECO abaixo (poupa ~1.1W nos 2 SSDs)";
-                _vBreakTip.Foreground = SignalViolet;
-            }
-            else if (!s.Battery.EnergySaver && s.EsThresh < 90)
-            {
-                _vBreakTip.Text = "! Dica: Ligue ECONOMIA WINDOWS (ES) abaixo (corta tarefas de fundo)";
-                _vBreakTip.Foreground = SignalAmber;
-            }
             else if (apuW > 8.5)
             {
-                _vBreakTip.Text = string.Format("! Vilao: APU em {0:0.0}W -> tente ECO ULTRA (8W / 4c)", apuW);
+                _vBreakTip.Text = string.Format("! Vilao: APU em {0:0.0}W -> tente ECO ULTRA (7W / 1.4GHz)", apuW);
                 _vBreakTip.Foreground = SignalGold;
-            }
-            else if (boardW > 4.5)
-            {
-                _vBreakTip.Text = string.Format("! Base alta ({0:0.0}W): apague LED teclado (Fn+F9) ou fans em AUTO", boardW);
-                _vBreakTip.Foreground = TextMuted;
             }
             else
             {
-                _vBreakTip.Text = "Sweet spot atingido! Todos os subsistemas otimizados.";
+                _vBreakTip.Text = "Sweet spot atingido! Sensores 100% reais (janela 5s sincronizada).";
                 _vBreakTip.Foreground = SignalGreen;
             }
         }
@@ -2605,6 +3211,11 @@ namespace NitroPower
                 menu.Items.Add(cp.Title + " (" + cp.Sub + ")", null, delegate { TriggerModeSwitch(cp.Key, cp.Title); });
             }
             menu.Items.Add(new WinForms.ToolStripSeparator());
+            menu.Items.Add("Power Bank 30W: BYPASS 0W BAT (+ ECO)", null, delegate { Dispatcher.Invoke((Action)delegate { ApplyChargerMode("bypass_25w", "BYPASS 0W BAT (AC 20.5W + ECO)"); }); });
+            menu.Items.Add("Power Bank 30W: CARGA LENTA 20.5W (+ ECO)", null, delegate { Dispatcher.Invoke((Action)delegate { ApplyChargerMode("limit_25w", "CARGA LENTA (AC 20.5W + ECO)"); }); });
+            menu.Items.Add("Carregador: NORMAL (135W)", null, delegate { Dispatcher.Invoke((Action)delegate { ApplyChargerMode("off", "NORMAL (135W)"); }); });
+            menu.Items.Add("Escolher Fonte (Power Bank / 135W)...", null, delegate { Dispatcher.Invoke((Action)delegate { ShowSourceChoiceDialog(); }); });
+            menu.Items.Add(new WinForms.ToolStripSeparator());
             _trayDetectItem = new WinForms.ToolStripMenuItem("", null, delegate { Dispatcher.Invoke((Action)delegate { ToggleDetectionPaused(); }); });
             menu.Items.Add(_trayDetectItem);
             UpdateDetectButtonVisual();
@@ -2637,19 +3248,31 @@ namespace NitroPower
         private void UpdateTrayIcon(TelemetrySnapshot s)
         {
             if (_tray == null) return;
-            string text = s.Battery.AcOnline ? "AC" : ((int)Math.Round(s.Battery.Watts)).ToString();
-            string key = text + "|" + s.Battery.AcOnline + "|" + s.GtxAwake;
+            string chgMode = (s.Charger != null) ? s.Charger.Mode : NativeHw.CurrentChargerMode;
+            string text;
+            DrawColor borderCol;
+            if (s.Battery.AcOnline && chgMode != "off")
+            {
+                text = chgMode.StartsWith("bypass") ? "BP" : "25";
+                borderCol = DrawColor.FromArgb(34, 197, 94);
+            }
+            else
+            {
+                text = s.Battery.AcOnline ? "AC" : ((int)Math.Round(s.Battery.Watts)).ToString();
+                borderCol = s.Battery.AcOnline ? DrawColor.FromArgb(96, 165, 250)
+                    : (s.Battery.Watts <= 15.5 ? DrawColor.FromArgb(34, 197, 94)
+                    : (s.Battery.Watts <= 20.0 ? DrawColor.FromArgb(245, 158, 11) : DrawColor.FromArgb(239, 68, 68)));
+            }
+            string key = text + "|" + s.Battery.AcOnline + "|" + s.GtxAwake + "|" + chgMode;
             string tip = s.Battery.AcOnline
-                ? string.Format("Nitro Power | AC ({0}%)\n{1} | {2}Hz", s.Battery.Percent, s.DetectedModeLabel, s.DisplayHz)
+                ? (chgMode != "off"
+                    ? string.Format("Nitro Power | {0}\nBat {1}% | {2}Hz", s.Charger != null ? s.Charger.Label : chgMode, s.Battery.Percent, s.DisplayHz)
+                    : string.Format("Nitro Power | AC ({0}%)\n{1} | {2}Hz", s.Battery.Percent, s.DetectedModeLabel, s.DisplayHz))
                 : string.Format("Nitro Power | -{0:0.0}W (~{1:0.0}h)\nBat {2}% | GTX {3} | {4}Hz", s.Battery.Watts, s.Battery.HoursRemaining, s.Battery.Percent, s.GtxState, s.DisplayHz);
             _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 
             if (key == _lastTrayKey) return;
             _lastTrayKey = key;
-
-            DrawColor borderCol = s.Battery.AcOnline ? DrawColor.FromArgb(96, 165, 250)
-                : (s.Battery.Watts <= 15.5 ? DrawColor.FromArgb(34, 197, 94)
-                : (s.Battery.Watts <= 20.0 ? DrawColor.FromArgb(245, 158, 11) : DrawColor.FromArgb(239, 68, 68)));
 
             using (Bitmap bmp = new Bitmap(32, 32))
             using (Graphics g = Graphics.FromImage(bmp))
